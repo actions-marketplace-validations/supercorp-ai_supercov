@@ -876,6 +876,23 @@ pub fn prepare_rust_project_for(
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     cfg: Option<&crate::rust_instrumenter::TargetCfg>,
 ) -> Result<PreparedRustProject, RustProjectError> {
+    prepare_with_compiler(workspace, roots, cfg, None)
+}
+
+impl PreparedRustProject {
+    pub(crate) fn collector_directory(&self) -> Option<PathBuf> {
+        self.probes
+            .native_collector
+            .then(|| self.workspace_root.join(crate::rust_runtime::COLLECTOR_DIR))
+    }
+}
+
+pub(crate) fn prepare_with_compiler(
+    workspace: &Path,
+    roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
+    cfg: Option<&crate::rust_instrumenter::TargetCfg>,
+    compiler: Option<std::process::Command>,
+) -> Result<PreparedRustProject, RustProjectError> {
     // Named apart from the crate roots below, which reuse `roots`.
     let source_roots = roots;
     let elapsed = |started: std::time::Instant| started.elapsed().as_secs_f64() * 1000.0;
@@ -1043,6 +1060,30 @@ pub fn prepare_rust_project_for(
 
     let token = manifest_token(&manifest);
     probes.token = token.clone();
+    // MSVC's linker opens the rlib without the extended path prefix.
+    // Once its path and terminator would exceed MAX_PATH, keep recording
+    // inside each crate, even if rustc could write the library itself.
+    #[cfg(windows)]
+    let compiler = compiler.filter(|_| {
+        use std::os::windows::ffi::OsStrExt;
+        workspace
+            .join(crate::rust_runtime::collector_file(&token))
+            .as_os_str()
+            .encode_wide()
+            .count()
+            < 260
+    });
+    // A Worker may build a second target from this workspace during
+    // a test. Keep its runtime available to both compilers.
+    probes.native_collector = compiler
+        .filter(|_| worker_roots.is_empty())
+        .map(|command| crate::rust_runtime::build_collector(command, &workspace, &token, &probes))
+        .transpose()
+        .map_err(|reason| RustProjectError::Instrument {
+            file: "Rust coverage recorder".into(),
+            reason,
+        })?
+        .is_some();
     let mut crate_roots = Vec::new();
     let mut crate_files = Vec::new();
     // A workspace has a crate at least.
@@ -1082,6 +1123,7 @@ pub fn prepare_rust_project_for(
             })?;
             source.push('\n');
             source.push_str(&runtime);
+            // fault-site: rust-project.write-runtime
             fs::write(&root, source).map_err(|error| RustProjectError::Io {
                 path: root,
                 reason: error.to_string(),
@@ -1135,6 +1177,7 @@ pub fn prepare_rust_project_for(
     Ok(PreparedRustProject {
         workspace_root: workspace,
         target_directory,
+        // These files authenticate the instrumented build on reuse.
         source_files: sources.into_keys().collect(),
         crate_roots,
         runtime_module,
@@ -1646,7 +1689,7 @@ fn integration_choice() {
         // Test code keeps its markers and nothing else.
         let helpers = fs::read_to_string(root.join("src/helpers.rs")).unwrap();
         assert!(helpers.contains("::assertion("), "{helpers}");
-        assert!(!helpers.contains("::hit("), "{helpers}");
+        assert!(!helpers.contains("::hit"), "{helpers}");
         fs::remove_dir_all(&root).ok();
     }
 
@@ -1928,7 +1971,9 @@ fn integration_choice() {
             .position(|id| id == &function.id)
             .unwrap();
         assert_eq!(
-            instrumented.matches(&format!("::hit({ordinal});")).count(),
+            instrumented
+                .matches(&format!("::hit_pair({ordinal}, "))
+                .count(),
             1
         );
         let build = Command::new("cargo")

@@ -3286,6 +3286,339 @@ fn file_times(
     times
 }
 
+#[test]
+fn rust_recorder_setup_errors_fail_the_build_before_a_test_runs() {
+    // A longer label plus a five-digit PID can put the library past
+    // MAX_PATH, selecting the embedded recorder before any fault fires.
+    let project = Project::empty("rlib-faults");
+    small_crate(&project);
+    project.git(&["init", "-q"]);
+    if project.root.to_str().unwrap().contains(char::is_whitespace) {
+        // This project uses the embedded recorder.
+        project.supercov(&["--", "cargo", "test"]).succeeds();
+        return;
+    }
+    for (op, site) in [
+        ("fs.create_dir", "rust-runtime.recorder-parent"),
+        ("fs.create_dir", "rust-runtime.recorder-directory"),
+        ("fs.write", "rust-runtime.recorder-source"),
+        ("spawn", "rust-runtime.compile-recorder"),
+    ] {
+        let mut command = project.supercov_command(&["--", "cargo", "test"]);
+        command
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env("SUPERCOV_TEST_FAULT", format!("{op}#{site}"));
+        let result = command.output().unwrap();
+        let log = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && fired_at(&log, site),
+            "{site}: {log}"
+        );
+        assert!(!project.root.join(".supercov/runs").exists());
+    }
+}
+
+/// Hold the library's first probe inside the allocator while a second
+/// thread reaches a different function. Only recursive calls on the
+/// opening thread should be ignored.
+#[test]
+fn rust_recorder_keeps_the_first_hit_from_another_thread() {
+    let project = Project::empty("rlib-threads");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        r#"pub fn first() -> usize {
+    11
+}
+pub fn second() -> usize {
+    22
+}
+pub fn path(bits: u8) -> usize {
+    if (bits & 1 != 0 || bits & 2 != 0) && (bits & 4 != 0 || bits & 8 != 0) && bits & 16 != 0 {
+        1
+    } else {
+        0
+    }
+}
+"#,
+    );
+    project.write(
+        "tests/first.rs",
+        r#"use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
+
+thread_local! { static HOLD: Cell<bool> = const { Cell::new(false) }; }
+static STEP: AtomicU8 = AtomicU8::new(0);
+
+struct Allocator;
+#[global_allocator]
+static HEAP: Allocator = Allocator;
+
+unsafe impl GlobalAlloc for Allocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if HOLD.with(|hold| hold.replace(false)) {
+            STEP.store(1, Ordering::Release);
+            let start = Instant::now();
+            while STEP.load(Ordering::Acquire) == 1 && start.elapsed() < Duration::from_secs(3) {
+                std::thread::yield_now();
+            }
+        }
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+fn together(one: fn() -> usize, other: fn() -> usize) -> (usize, usize) {
+    STEP.store(0, Ordering::Release);
+    let first = std::thread::spawn(move || {
+        HOLD.with(|hold| hold.set(true));
+        let answer = one();
+        HOLD.with(|hold| hold.set(false));
+        answer
+    });
+    while STEP.load(Ordering::Acquire) == 0 && !first.is_finished() {
+        std::thread::yield_now();
+    }
+    let answer = other();
+    STEP.store(2, Ordering::Release);
+    (first.join().unwrap(), answer)
+}
+
+#[test]
+fn both_threads() {
+    assert_eq!(together(w::first, w::second), (11, 22));
+    // Fill the eight mapped slots, then race two different combinations
+    // while the first overflow record opens the file.
+    for bits in [0, 1, 2, 5, 6, 9, 10, 21] {
+        w::path(bits);
+    }
+    assert_eq!(together(|| w::path(22), || w::path(25)), (1, 1));
+    assert_eq!(w::path(26), 1);
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project
+        .supercov(&["--", "cargo", "test", "--test", "first"])
+        .succeeds();
+    for at in ["src/lib.rs:2", "src/lib.rs:5"] {
+        let detail = project.supercov(&["runs", "latest", "line", at]).succeeds();
+        assert!(detail.contains("both_threads"), "{at}: {detail}");
+    }
+    let detail = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "decision",
+            "src/lib.rs:8",
+            "--limit",
+            "20",
+        ])
+        .succeeds();
+    assert_eq!(detail.matches("  tests=1 ").count(), 11, "{detail}");
+    contains_all(&detail, &["FTT-T -> T", "T-FTT -> T", "FTFTT -> T"]);
+}
+
+/// The workspace repeats the project name. Make the library path too
+/// long for link.exe while the crate's own files still fit.
+#[cfg(windows)]
+#[test]
+fn rust_recorder_keeps_measuring_beyond_the_windows_linker_path_limit() {
+    use std::os::windows::ffi::OsStrExt;
+    let parent = Project::empty("link");
+    // Reserve 32 units for the workspace directories and separators.
+    // Aim for a 216-unit workspace even under a very short TEMP.
+    let width = 184_usize.saturating_sub(parent.root.as_os_str().encode_wide().count());
+    let project = Project {
+        root: parent.root.join("w".repeat(width.div_ceil(2).max(1))),
+    };
+    small_crate(&project);
+    project.git(&["init", "-q"]);
+    let result = project.supercov(&["--", "cargo", "test", "--lib"]);
+    result.succeeds();
+    let log = result.stderr();
+    assert!(log.contains("Rust coverage: 1 test(s)"), "{log}");
+    let workspace = project
+        .root
+        .join(".supercov/workspaces/workspace")
+        .join(project.root.file_name().unwrap());
+    assert!(!workspace.join(".supercov/recorder").exists());
+}
+
+/// Without a target cfg the recorder stays in the source, so no additional
+/// compiler command or library search path is needed.
+#[test]
+fn rust_recorder_stays_embedded_when_the_target_query_fails() {
+    let project = Project::empty("rust-recorder-no-cfg");
+    small_crate(&project);
+    project.git(&["init", "-q"]);
+    let result = project.supercov_with(
+        &["--", "cargo", "test", "--lib"],
+        &[(
+            "SUPERCOV_TEST_FAULT",
+            "spawn#rust-cargo-configuration.target-cfg",
+        )],
+    );
+    result.succeeds();
+    let log = result.stderr();
+    assert!(
+        fired_at(&log, "rust-cargo-configuration.target-cfg"),
+        "{log}"
+    );
+    assert!(log.contains("Rust coverage: 1 test(s)"), "{log}");
+    let workspace = project
+        .root
+        .join(".supercov/workspaces/workspace")
+        .join(project.root.file_name().unwrap());
+    assert!(!workspace.join(".supercov/recorder").exists());
+}
+
+/// A test can invoke Cargo again on the measured crate without inheriting
+/// the outer build's flags. Its program still writes into that test's region.
+#[test]
+fn rust_recorder_keeps_the_hits_of_a_nested_cargo_build() {
+    let project = Project::empty("rust-recorder-nested");
+    small_crate(&project);
+    project.write(
+        "src/main.rs",
+        "fn main() { assert_eq!(w::double(4), 8); }\n",
+    );
+    project.write(
+        "tests/nested.rs",
+        r#"#[test]
+fn builds_again() {
+    let status = std::process::Command::new(env!("CARGO"))
+        .args(["run", "--offline", "--quiet", "--target-dir", "target/nested"])
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .status().unwrap();
+    assert!(status.success());
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project
+        .supercov(&["--", "cargo", "test", "--test", "nested"])
+        .succeeds();
+    let line = project.supercov(&["runs", "latest", "line", "src/lib.rs:5"]);
+    line.succeeds();
+    assert!(line.stdout().contains("builds_again"), "{}", line.stdout());
+}
+
+/// The library is authenticated when a build is carried to another run.
+/// Replacing even its final byte makes the build unusable.
+#[test]
+fn rust_recorder_is_a_checked_build_input_and_never_a_coverage_subject() {
+    let project = Project::empty("rlib-cache");
+    small_crate(&project);
+    project.git(&["init", "-q"]);
+    let command = ["--", "cargo", "test", "--no-run"];
+    let build = || {
+        let mut process = project.supercov_command(&command);
+        for variable in [
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_ENCODED_RUSTFLAGS",
+        ] {
+            process.env_remove(variable);
+        }
+        let output = process.output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{log}");
+        assert!(!log.contains("libsupercov_collector_"), "{log}");
+        log
+    };
+    build();
+    let workspace = project
+        .root
+        .join(".supercov/workspaces/workspace")
+        .join(project.root.file_name().unwrap());
+    let directory = workspace.join(".supercov/recorder");
+    assert!(build().contains("already there: nothing to build"));
+    // A path with a space cannot be passed through Cargo's RUSTFLAGS.
+    if workspace.to_str().unwrap().contains(char::is_whitespace) {
+        assert!(!directory.exists());
+        return;
+    }
+    let file = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "rlib"))
+        .unwrap();
+    let mut bytes = std::fs::read(&file).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&file, &bytes).unwrap();
+    assert!(!build().contains("already there: nothing to build"));
+    assert_ne!(std::fs::read(&file).unwrap(), bytes);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        for original in [directory, workspace.join(".supercov")] {
+            let outside = Project::empty("rust-recorder-outside");
+            let moved = outside.root.join("moved");
+            std::fs::rename(&original, &moved).unwrap();
+            symlink(&moved, &original).unwrap();
+            assert!(!build().contains("already there: nothing to build"));
+            assert!(moved.is_dir());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rust_recorder_respects_the_compiler_and_cargo_flag_boundaries() {
+    for (variable, label) in [
+        ("RUSTC_WRAPPER", "wrapped"),
+        ("RUSTC_WORKSPACE_WRAPPER", "workspace-wrapper"),
+        ("CARGO_ENCODED_RUSTFLAGS", "encoded"),
+        ("RUSTFLAGS", "path with spaces"),
+    ] {
+        let project = Project::empty(label);
+        small_crate(&project);
+        project.write_script("wrapper", "#!/bin/sh\nexec \"$@\"\n");
+        project.git(&["init", "-q"]);
+        let wrapper = project.root.join("wrapper");
+        let value = if variable.ends_with("WRAPPER") {
+            wrapper.to_str().unwrap()
+        } else {
+            "-Cdebuginfo=0"
+        };
+        let result = project.supercov_with(&["--", "cargo", "test", "-q"], &[(variable, value)]);
+        result.succeeds();
+        let workspace = project
+            .root
+            .join(".supercov/workspaces/workspace")
+            .join(project.root.file_name().unwrap());
+        assert!(!workspace.join(".supercov/recorder").exists(), "{variable}");
+        assert!(
+            result.stderr().contains("Rust coverage: 2 test(s)"),
+            "{}",
+            result.stderr()
+        );
+    }
+    let project = Project::empty("refuse-recorder");
+    small_crate(&project);
+    project.write_script("compiler", "#!/bin/sh\ncase \" $* \" in *' --crate-name supercov_collector_'*) echo recorder-refused >&2; exit 1 ;; esac\nexec rustc \"$@\"\n");
+    project.git(&["init", "-q"]);
+    let compiler = project.root.join("compiler");
+    let result = project.supercov_with(
+        &["--", "cargo", "test"],
+        &[("RUSTC", compiler.to_str().unwrap())],
+    );
+    assert_ne!(result.code(), 0, "{}", result.stderr());
+    assert!(
+        result.stderr().contains("recorder-refused"),
+        "{}",
+        result.stderr()
+    );
+}
+
 /// `--no-run` builds the instrumented copy once and records no run; a run
 /// of the same command in a fresh checkout that carries the copy and the
 /// target reuses the build -- Cargo writes nothing -- and answers as a run
@@ -3480,6 +3813,16 @@ fn a_no_run_build_that_fails_says_so() {
             vec!["--", "cargo", "test", "--no-run"],
             "diagnostics@2",
             "test fault at diagnostics",
+        ),
+        (
+            vec!["--", "cargo", "test", "--no-run"],
+            "fs.open#rust-build-cache.open-artifact",
+            "rust-build-cache.open-artifact",
+        ),
+        (
+            vec!["--", "cargo", "test", "--no-run"],
+            "fs.read_from#rust-build-cache.read-artifact",
+            "rust-build-cache.read-artifact",
         ),
         (
             vec!["--", "cargo", "test", "--no-run"],
@@ -8017,6 +8360,56 @@ fn a_second_run_restores_the_browser_runtime_the_bundled_modules_import() {
         .supercov(&["runs", "latest", "file", "app/price.mjs"])
         .succeeds();
     assert!(file.contains("Lines not executed              0"), "{file}");
+}
+
+/// Which process writes its journal first must not decide which vector
+/// appears on page one or which tests witness the condition.
+#[test]
+fn node_test_decision_pages_are_independent_of_worker_names() {
+    let project = Project::empty("node-worker-order");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write(
+        "src/value.js",
+        "export function sign(n) {\n  if (n > 0) return 1;\n  return 0;\n}\n",
+    );
+    for n in [0, 1] {
+        project.write(
+            &format!("test/{n}.test.js"),
+            &format!(
+                r#"import {{ test }} from 'node:test';
+import assert from 'node:assert/strict';
+import {{ sign }} from '../src/value.js';
+process.env.SUPERCOV_EXECUTION_LOG_SHARD = process.env.REVERSE === 'yes' ? '{n}' : '{other}';
+test('sign of {n}', () => assert.equal(sign({n}), {n}));
+"#,
+                other = 1 - n
+            ),
+        );
+    }
+    project.git(&["init", "-q"]);
+    let page = |reverse| {
+        project
+            .supercov_with(&["--", "node", "--test"], &[("REVERSE", reverse)])
+            .succeeds();
+        let reply = project
+            .supercov(&[
+                "runs",
+                "latest",
+                "decision",
+                "src/value.js:2",
+                "--limit",
+                "1",
+                "--json",
+            ])
+            .json();
+        let detail = &reply["data"]["decisions"][0];
+        let vectors = &detail["vectors"];
+        let tests = &detail["conditions"][0]["witnessTests"];
+        assert_eq!(vectors.as_array().map(Vec::len), Some(1), "{reply}");
+        assert_eq!(tests.as_array().map(Vec::len), Some(2), "{reply}");
+        (vectors.clone(), tests.clone())
+    };
+    assert_eq!(page("no"), page("yes"));
 }
 
 /// A hit before an assertion belongs only to its test even if the clock
@@ -13063,6 +13456,245 @@ fn a_changed_helper_reaches_the_tests_that_load_it_and_an_unplaced_one_reaches_a
 /// configuration to the fingerprint; `tests affected` reads such a file as a
 /// helper, and only Cargo's own configuration as a change to every test.
 #[test]
+fn rust_serial_doctests_observe_the_same_worker_limit() {
+    // The pair of tests in b.rs is batched when the environment alone
+    // selects one worker. The single test in a.rs still runs first.
+    for (setting, extra) in [("1", &[][..]), ("2", &["--", "--test-threads", "1"][..])] {
+        let project = Project::empty("rust-serial-docs");
+        small_crate(&project);
+        project.write("src/lib.rs", "pub mod a;\npub mod b;\n");
+        project.write(
+            "src/a.rs",
+            r#"/// ```
+/// std::fs::write("serial-step", w::a::first().to_string()).unwrap();
+/// ```
+pub fn first() -> u32 {
+    42
+}
+"#,
+        );
+        project.write(
+            "src/b.rs",
+            r#"/// ```
+/// assert_eq!(std::fs::read_to_string("serial-step").unwrap(), "42");
+/// ```
+/// ```
+/// assert_eq!(w::b::second(), 7);
+/// ```
+pub fn second() -> u32 {
+    7
+}
+"#,
+        );
+        project.git(&["init", "-q"]);
+        let mut args = vec!["--", "cargo", "test", "--doc"];
+        args.extend_from_slice(extra);
+        let ran = project.supercov_with(&args, &[("RUST_TEST_THREADS", setting)]);
+        assert_eq!(ran.code(), 0, "{}", ran.stderr());
+        assert!(
+            ran.stderr().contains("Rust coverage: 3 test(s)"),
+            "{}",
+            ran.stderr()
+        );
+    }
+}
+
+#[test]
+fn rust_lone_patterns_record_exhaustion_but_not_a_break_as_a_miss() {
+    let project = Project::empty("rust-pattern");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        r#"pub fn scan(mut values: &[Option<i32>]) {
+    while let Some((head, tail)) = values.split_first() {
+        if let Some(value) = head {
+            if *value == 0 { break; }
+        }
+        if (if let Some(inner) = head { *inner < 0 } else { false }) { return; }
+        values = tail;
+    }
+}
+
+#[test]
+fn breaks() { scan(&[None, Some(0)]); }
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project
+        .supercov(&["--", "cargo", "test", "--lib"])
+        .succeeds();
+    let decision = |line: &str| {
+        project
+            .supercov(&["runs", "latest", "decision", line])
+            .succeeds()
+    };
+    let loop_result = decision("src/lib.rs:2");
+    assert!(
+        loop_result.contains("T -> T") && !loop_result.contains("F -> F"),
+        "{loop_result}"
+    );
+    contains_all(&decision("src/lib.rs:3"), &["F -> F", "T -> T"]);
+    project.edit("src/lib.rs", "Some(0)", "Some(1)");
+    project
+        .supercov(&["--", "cargo", "test", "--lib"])
+        .succeeds();
+    contains_all(&decision("src/lib.rs:2"), &["T -> T", "F -> F"]);
+}
+
+#[test]
+fn rust_parallel_tests_have_distinct_temporary_directories() {
+    let scratch = Project::empty("rust-temp-parent");
+    let parent = scratch.root.to_str().unwrap();
+    let project = Project::empty("rust-parallel-temp");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        r#"pub fn claim() {
+    let dir = std::env::temp_dir();
+    assert!(dir.starts_with(std::env::var("TEMP_PARENT").unwrap()));
+    std::fs::create_dir(dir.join("case-0")).unwrap();
+}
+
+#[test]
+fn first() { claim(); }
+
+#[test]
+fn second() { claim(); }
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project
+        .supercov_with(
+            &["--", "cargo", "test", "--lib", "--", "--test-threads=2"],
+            &[
+                ("TMPDIR", parent),
+                ("TMP", parent),
+                ("TEMP", parent),
+                ("TEMP_PARENT", parent),
+            ],
+        )
+        .succeeds();
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/lib.rs:4"])
+        .succeeds();
+    assert!(line.contains("first") && line.contains("second"), "{line}");
+    assert!(!scratch.root.join("case-0").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn rust_parallel_tests_stop_when_the_temporary_parent_disappears() {
+    let scratch = Project::empty("rust-temp-unavailable");
+    let parent = scratch.root.join("parent");
+    let target = scratch.root.join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &parent).unwrap();
+    let project = Project::empty("rust-temp-failure");
+    small_crate(&project);
+    project.write(
+        "src/lib.rs",
+        r#"fn remove_parent() {
+    // Whichever worker finishes first blocks the third launch.
+    let path = std::env::var("TEMP_PARENT").unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(!std::path::Path::new(&path).exists());
+}
+
+#[test]
+fn a_first() { remove_parent(); }
+
+#[test]
+fn b_second() { remove_parent(); }
+
+#[test]
+fn c_must_not_start() {
+    std::fs::write("unexpected", "ran").unwrap();
+}
+"#,
+    );
+    project.git(&["init", "-q"]);
+    let path = parent.to_str().unwrap();
+    let ran = project.supercov_with(
+        &["--", "cargo", "test", "--lib", "--", "--test-threads=2"],
+        &[("TMPDIR", path), ("TEMP_PARENT", path)],
+    );
+    assert_ne!(ran.code(), 0);
+    assert!(
+        ran.stderr().contains("could not launch Rust test process"),
+        "{}",
+        ran.stderr()
+    );
+    assert!(!project.root.join("unexpected").exists());
+}
+
+#[test]
+fn rust_results_across_worker_batches_keep_their_own_hits() {
+    let project = Project::empty("rust-results");
+    small_crate(&project);
+    let mut source = String::from(
+        "pub fn pick(n: u32) -> u32 {\n    if n == 64 {\n        return 9;\n    }\n    0\n}\n",
+    );
+    for n in 0..66 {
+        let expected = if n == 64 { 9 } else { 0 };
+        source.push_str(&format!(
+            "#[test] fn case_{n:02}() {{ assert_eq!(pick({n}), {expected}); }}\n"
+        ));
+    }
+    project.write("src/lib.rs", &source);
+    project.git(&["init", "-q"]);
+    project
+        .supercov(&["--", "cargo", "test", "--lib"])
+        .succeeds();
+    let run = project.supercov(&["runs", "latest", "--json"]).json();
+    assert_eq!(run["data"]["tests"], 66, "{run}");
+    let hit = project
+        .supercov(&["runs", "latest", "line", "src/lib.rs:3"])
+        .succeeds();
+    assert!(
+        hit.contains("case_64") && !hit.contains("case_63") && !hit.contains("case_65"),
+        "{hit}"
+    );
+}
+
+#[test]
+fn rust_serial_tests_finish_in_order_and_keep_distinct_evidence() {
+    for (setting, extra) in [("1", &[][..]), ("2", &["--", "--test-threads=1"][..])] {
+        let project = Project::empty("rust-serial");
+        small_crate(&project);
+        project.write(
+            "src/lib.rs",
+            r#"pub fn first() -> u32 {
+    42
+}
+
+#[test]
+fn a_write() {
+    std::fs::write("serial-step", first().to_string()).unwrap();
+}
+
+#[test]
+fn b_read() {
+    assert_eq!(std::fs::read_to_string("serial-step").unwrap(), "42");
+}
+"#,
+        );
+        project.git(&["init", "-q"]);
+        let mut args = vec!["--", "cargo", "test", "--lib"];
+        args.extend_from_slice(extra);
+        project
+            .supercov_with(&args, &[("RUST_TEST_THREADS", setting)])
+            .succeeds();
+        let line = project
+            .supercov(&["runs", "latest", "line", "src/lib.rs:2"])
+            .succeeds();
+        assert!(
+            line.contains("a_write") && !line.contains("b_read"),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn a_rust_run_reads_a_data_file_as_a_helper_and_cargo_configuration_as_every_test() {
     let project = Project::empty("rust-helpers");
     small_crate(&project);
@@ -17634,6 +18266,85 @@ fn a_per_name_doctest_pass_must_run_its_doctest_alone_and_once() {
     assert!(output.contains("could not launch"), "{output}");
 }
 
+#[test]
+fn rustdoc_checks_the_example_but_does_not_diagnose_generated_parentheses() {
+    let project = Project::empty("rustdoc-generated-parens");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = 'w'\nversion = '0.1.0'\nedition = '2021'\n[workspace]\n",
+    );
+    project.write(
+        "src/lib.rs",
+        r#"/// ```
+/// assert!(w::between(3));
+/// ```
+///
+/// ```compile_fail
+/// #![deny(unused_parens)]
+/// if (w::between(3)) {}
+/// ```
+pub fn between(n: u32) -> bool {
+    if n > 1 && n < 8 {
+        return true;
+    }
+    false
+}
+"#,
+    );
+    project.write(".gitignore", "target/\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let ran = project.supercov_with(
+        &["--", "cargo", "test", "--doc"],
+        &[("RUSTDOCFLAGS", "-D warnings")],
+    );
+    assert_eq!(ran.code(), 0, "{}", ran.stderr());
+    assert!(
+        ran.stderr().contains("Rust coverage: 2 test(s)"),
+        "{}",
+        ran.stderr()
+    );
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/lib.rs:11"])
+        .succeeds();
+    assert!(line.contains("src/lib.rs - between (line 1)"), "{line}");
+    assert!(!line.contains("line 5)"), "{line}");
+}
+
+#[test]
+fn doctests_of_one_large_file_keep_each_tests_own_lines() {
+    let project = Project::empty("large-doctest-file");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = 'w'\nversion = '0.1.0'\nedition = '2021'\n[workspace]\n",
+    );
+    let source = (0..20).map(|n| format!(
+        "/// ```\n/// assert_eq!(w::f{n}(), {n});\n/// ```\npub fn f{n}() -> u32 {{\n    {n}\n}}\n\n"
+    )).collect::<String>();
+    project.write("src/lib.rs", &source);
+    project.write(".gitignore", "target/\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let ran = project.supercov(&["--", "cargo", "test", "--doc", "-q"]);
+    assert_eq!(ran.code(), 0, "{}", ran.stderr());
+    assert!(
+        ran.stderr().contains("Rust coverage: 20 test(s)"),
+        "{}",
+        ran.stderr()
+    );
+    for n in 0..20 {
+        let query = format!("src/lib.rs:{}", 7 * n + 5);
+        let line = project
+            .supercov(&["runs", "latest", "line", &query])
+            .succeeds();
+        assert!(
+            line.contains(&format!("src/lib.rs - f{n} (line {})", 7 * n + 1)),
+            "{line}"
+        );
+        assert!(line.contains("(1 covering test)"), "{line}");
+    }
+}
+
 /// The doctests of one file run in one rustdoc, one after another, each
 /// named by the line its harness printed as it started it: every doctest
 /// is a test of its own, with its own evidence, as when each ran alone. A
@@ -17649,11 +18360,17 @@ fn doctests_of_one_file_run_in_one_rustdoc_each_named() {
         );
         project.write(
             "src/lib.rs",
-            "pub mod one;\n\n/// ```\n/// assert_eq!(w::double(1), 2);\n/// ```\npub fn double(n: u32) -> u32 {\n    if n == 0 { 0 } else { n * 2 }\n}\n\n/// ```\n/// assert_eq!(w::half(4), 2);\n/// ```\n///\n/// ```should_panic\n/// w::half(1);\n/// ```\npub fn half(n: u32) -> u32 {\n    assert!(n % 2 == 0, \"odd\");\n    n / 2\n}\n",
+            "pub mod one; pub mod earlier;\n\n/// ```\n/// assert_eq!(w::double(1), 2);\n/// ```\npub fn double(n: u32) -> u32 {\n    if n == 0 { 0 } else { n * 2 }\n}\n\n/// ```\n/// assert_eq!(w::half(4), 2);\n/// ```\n///\n/// ```should_panic\n/// w::half(1);\n/// ```\npub fn half(n: u32) -> u32 {\n    assert!(n % 2 == 0, \"odd\");\n    n / 2\n}\n",
         );
         project.write(
             "src/one.rs",
             "/// ```\n/// assert_eq!(w::one::one(), 1);\n/// ```\npub fn one() -> u32 {\n    1\n}\n",
+        );
+        // A shorter batch sorts before lib.rs by path. Running the longer
+        // one first must preserve which tests reached which function.
+        project.write(
+            "src/earlier.rs",
+            "/// ```\n/// assert_eq!(w::earlier::add(1), 2);\n/// ```\n///\n/// ```\n/// assert_eq!(w::earlier::add(3), 4);\n/// ```\npub fn add(n: u32) -> u32 {\n    n + 1\n}\n",
         );
         project.write(".gitignore", "target/\n");
         project.git(&["init", "-q"]);
@@ -17664,7 +18381,7 @@ fn doctests_of_one_file_run_in_one_rustdoc_each_named() {
     let ran = project.supercov(&["--", "cargo", "test", "-q"]);
     assert_eq!(ran.code(), 0, "{}", ran.stderr());
     assert!(
-        ran.stderr().contains("Rust coverage: 4 test(s)"),
+        ran.stderr().contains("Rust coverage: 6 test(s)"),
         "{}",
         ran.stderr()
     );
@@ -17683,6 +18400,16 @@ fn doctests_of_one_file_run_in_one_rustdoc_each_named() {
         "{line}"
     );
 
+    let earlier = project
+        .supercov(&["runs", "latest", "line", "src/earlier.rs:9"])
+        .succeeds();
+    assert!(
+        earlier.contains("src/earlier.rs - earlier::add (line 1)")
+            && earlier.contains("src/earlier.rs - earlier::add (line 5)")
+            && !earlier.contains("src/lib.rs -"),
+        "{earlier}"
+    );
+
     let stand_in = "env:SUPERCOV_DOCTEST_WRAPPER_ROOT/";
     for (fault, place) in [
         (
@@ -17690,12 +18417,16 @@ fn doctests_of_one_file_run_in_one_rustdoc_each_named() {
             "rust-owned-doctests.run-batched.launch",
         ),
         (
-            format!("{stand_in}wait#rust-owned-doctests.run-batched.reap"),
-            "rust-owned-doctests.run-batched.reap",
+            format!("{stand_in}fs.open_with#rust-owned-doctests.run-batched.open"),
+            "rust-owned-doctests.run-batched.open",
         ),
         (
-            "__doctest-runner/fs.write#rust-owned-doctests.asked-name.write".to_owned(),
-            "rust-owned-doctests.asked-name.write",
+            format!("{stand_in}fs.read#rust-owned-doctests.run-batched.read"),
+            "rust-owned-doctests.run-batched.read",
+        ),
+        (
+            "__doctest-runner/fs.read#rust-owned-doctests.batch-name.read".to_owned(),
+            "rust-owned-doctests.batch-name.read",
         ),
     ] {
         let project = crate_with_doctests("doctest-batch-steps");
@@ -17727,6 +18458,10 @@ fn the_doctest_runtool_records_each_binary_rustdoc_hands_it() {
                 project.root.join(binary).to_str().unwrap(),
             ],
             &[
+                (
+                    "SUPERCOV_DOCTEST_BATCH_OUTPUT",
+                    directory.join("harness.out").to_str().unwrap(),
+                ),
                 ("FAKE_RUSTDOC_DIR", directory.to_str().unwrap()),
                 // Neither makes this the wrapper or a merged harness's
                 // child: the runtool is named by its argument, and a child
@@ -17742,6 +18477,86 @@ fn the_doctest_runtool_records_each_binary_rustdoc_hands_it() {
             .unwrap_or_default();
         (ran, record)
     };
+    // A finished case is never credited with a later binary's evidence.
+    let (ran, record) = runtool(
+        "no-active",
+        "batched",
+        "bin/doctest",
+        &[("harness.out", "test src/lib.rs - a (line 1) ... ok\n")],
+        "",
+    );
+    let output = ran.exits(101);
+    assert!(
+        output.contains("did not name the active doctest"),
+        "{output}"
+    );
+    assert!(record.is_null());
+    // Test output is never a merged-harness announcement in a batch.
+    project.write_script(
+        "bin/intentional-failure",
+        "#!/bin/sh\necho 'running 0 tests'\necho 'own stderr' >&2\nexit 42\n",
+    );
+    let (ran, record) = runtool(
+        "batch-output",
+        "batched",
+        "bin/intentional-failure",
+        &[("harness.out", "test src/lib.rs - a (line 1) ... ")],
+        "",
+    );
+    assert_eq!(ran.code(), 42, "{}", ran.stderr());
+    assert!(ran.stdout().contains("running 0 tests"));
+    assert!(ran.stderr().contains("own stderr"));
+    assert_eq!(record["kind"], "standalone");
+    assert_eq!(record["name"], "src/lib.rs - a (line 1)");
+    // A dangling link is absent to the initial existence check but
+    // occupied to exclusive creation, just like a concurrent claim.
+    let claims = project.root.join("occupied/invocations");
+    std::fs::create_dir_all(&claims).unwrap();
+    let first = claims.join("00000000.claim");
+    std::os::unix::fs::symlink("missing", &first).unwrap();
+    let (ran, record) = runtool(
+        "occupied",
+        "batched",
+        "bin/intentional-failure",
+        &[("harness.out", "test src/lib.rs - c (line 3) ... ")],
+        "",
+    );
+    ran.exits(42);
+    assert!(record.is_null());
+    assert!(first.is_symlink());
+    let next: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(claims.join("00000001.json")).unwrap()).unwrap();
+    assert_eq!(next["name"], "src/lib.rs - c (line 3)");
+    let (ran, record) = runtool(
+        "unrecorded-batch",
+        "batched",
+        "bin/intentional-failure",
+        &[("harness.out", "test src/lib.rs - d (line 4) ... ")],
+        "fs.write#rust-owned-doctests.doctest-runtool-inner.write-batch-record",
+    );
+    let error = ran.exits(101);
+    assert!(
+        fired_at(
+            &error,
+            "rust-owned-doctests.doctest-runtool-inner.write-batch-record"
+        ),
+        "{error}"
+    );
+    assert!(!error.contains("own stderr"), "{error}");
+    assert!(record.is_null());
+    let (ran, _) = runtool(
+        "missing-binary",
+        "batched",
+        "bin/missing",
+        &[("harness.out", "test src/lib.rs - b (line 2) ... ")],
+        "",
+    );
+    ran.exits(101);
+    assert!(
+        std::fs::read_to_string(project.root.join("missing-binary.error"))
+            .unwrap()
+            .contains("could not launch")
+    );
     // A binary listing nothing leaves no listing behind.
     let (ran, record) = runtool("empty-list", "list", "bin/doctest", &[], "");
     ran.succeeds();
@@ -18260,6 +19075,15 @@ fn ctrl_c_during_a_go_python_ruby_or_jvm_run_exits_as_the_signal_and_publishes_n
         );
         project.write("w_test.go", "package w\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestWaits(t *testing.T) {\n\tif Double(2) != 4 {\n\t\tt.Fatal(\"double\")\n\t}\n\tfmt.Println(\"waiting now\")\n\ttime.Sleep(60 * time.Second)\n}\n");
         project.git(&["init", "-q"]);
+        // A fresh Go cache can take the entire terminal wait to build the
+        // standard library. Compile the fixture without running it before
+        // the wait begins. Supercov still builds and runs its measured copy.
+        let build = std::process::Command::new(go)
+            .current_dir(&project.root)
+            .args(["test", "-c", "-o", "/dev/null", "."])
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{build:?}");
         interrupt(&project, &["--", go, "test", "-v", "./..."], "waiting now");
     }
     let project = Project::empty("interrupt-python");
@@ -18634,7 +19458,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.file_type@1",
             "fs.create_dir_all@9",
             "fs.rename@6",
-            "fs.open@10",
+            "fs.open_with#evidence-archive.write-entries.open-with => evidence-archive.write-entries.open-with",
             "fs.canonicalize@9",
             "fs.canonicalize@10",
             "fs.canonicalize@11",
@@ -18643,12 +19467,14 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.read_to_string@5",
             "fs.read_to_string@6",
             "fs.write@3",
-            "fs.write@4",
+            "fs.write#rust-project.write-runtime => rust-project.write-runtime",
             "fs.create_dir_all@8",
             "fs.create_dir_all@10",
             "fs.rename@3",
-            "fs.open@5",
-            "fs.file_type@9",
+            // The fifth open can be the optional archive directory sync on
+            // Windows. Name the binary and the completed archive separately.
+            "fs.open#rust-build-cache.open-artifact => rust-build-cache.open-artifact",
+            "fs.file_type#rust-runtime.region-file-type => rust-runtime.region-file-type",
             "fs.read@10",
             "fs.read@11",
             // The lock and recovery, the inputs captured and digested, the
@@ -18672,7 +19498,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.canonicalize#12",
             "fs.canonicalize#13",
             "fs.canonicalize#14",
-            "fs.create_dir#2",
+            "fs.create_dir#rust-test-runner.test-evidence-directory => rust-test-runner.test-evidence-directory",
             "fs.read_dir#8",
             // The doctest runner: Supercov's own path resolved, the packages
             // it recorded listed and read, a doctest's evidence listed.
@@ -18695,6 +19521,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "spawn",
             // The store of copies made.
             "fs.create_dir_all#workspace.ensure-container => workspace.ensure-container",
+            "fs.open#lifecycle.hash-evidence => lifecycle.hash-evidence",
         ],
     );
     // A binary none of whose tests were asked for is listed again for how
@@ -18714,7 +19541,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             small_crate,
             &["--", "cargo", "nextest", "run"],
             &[
-                "fs.write@5",
+                "fs.write#rust-owned-nextest.write-plan => rust-owned-nextest.write-plan",
                 // The attempts' directory, Supercov's own path, Cargo's
                 // runner configuration resolved, the attempts listed and
                 // read, an attempt's evidence listed.
@@ -18752,10 +19579,10 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
 #[test]
 fn a_rust_run_that_cannot_put_its_wrangler_in_place_says_so() {
     for fault in [
-        "fs.create_dir_all@11",
-        "fs.write@5",
-        "fs.set_permissions@1",
-        "fs.write@6",
+        "fs.create_dir_all#rust-worker.stand-in-tools",
+        "fs.write#rust-worker.stand-in-script",
+        "fs.set_permissions#rust-worker.stand-in-mode",
+        "fs.write#rust-worker.inspector-hook",
     ] {
         let project = Project::empty("worker-stand-in");
         small_crate(&project);
@@ -18794,7 +19621,7 @@ fn a_rust_run_that_cannot_put_its_wrangler_in_place_says_so() {
             .succeeds();
         // With no wrangler installed there is none to stand in for: a test
         // that looks for one finds none, as it would without Supercov.
-        if fault != "fs.write@6" {
+        if fault != "fs.write#rust-worker.inspector-hook" {
             continue;
         }
         let bare = std::env::split_paths(&std::env::var_os("PATH").unwrap())
@@ -24091,6 +24918,41 @@ fn a_summary_whose_unclassified_source_cannot_be_read_is_refused() {
             "coverage-query.coverage-summary-query.unclassified-source"
         ),
         "{said}"
+    );
+}
+
+/// A worker's empty event table is still a test that ran. Its neighbour's
+/// hit must stay with that neighbour when both records enter the report.
+#[test]
+fn an_empty_event_table_counts_its_test_without_claiming_a_hit() {
+    let project = Project::cart("empty-event-table");
+    project.write(
+        "test/empty.test.js",
+        r#"import test from "node:test";
+import fs from "node:fs";
+import path from "node:path";
+
+test("writes a worker record", () => {
+  const directory = path.join(process.env.SUPERCOV_SERVER_EVIDENCE_ROOT, process.env.SUPERCOV_RUN_ID);
+  fs.mkdirSync(directory, { recursive: true });
+  const eventRuns = { phases: [], data: [], decisions: [], logicals: [] };
+  const record = { test: "empty worker", testId: "vitest:empty", status: "passed", runtime: [{ hits: [], eventRuns }] };
+  fs.writeFileSync(path.join(directory, "empty.mcdc.jsonl"), JSON.stringify(record) + "\n");
+});
+"#,
+    );
+    project.commit("empty worker");
+    project.supercov(&["--", "node", "--test"]).succeeds();
+    let run = project.supercov(&["runs", "latest", "--json"]).json();
+    assert_eq!(run["data"]["tests"], 5, "{run}");
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/cart.js:2"])
+        .succeeds();
+    assert!(
+        line.contains("total adds prices")
+            && line.contains("total applies a coupon")
+            && !line.contains("empty worker"),
+        "{line}"
     );
 }
 
@@ -29649,17 +30511,13 @@ fn mutants_test_runs_alone_a_survivor_no_attempt_ran() {
 #[test]
 fn a_survivor_no_attempt_ran_keeps_no_progress_when_the_budget_stops_it_alone() {
     let modules = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../node_modules");
-    let available = std::process::Command::new("node")
-        .args(["--input-type=module", "-e", "import { chromium } from '@playwright/test'; import { existsSync } from 'node:fs'; process.exit(existsSync(chromium.executablePath()) ? 0 : 1)"])
-        .current_dir(modules.parent().unwrap())
-        .output()
-        .is_ok_and(|output| output.status.success());
-    if !available {
+    // This suite uses Playwright's APIRequestContext, without a browser.
+    if !modules.join("@playwright/test").exists() {
         assert!(
             std::env::var_os("SUPERCOV_REQUIRE_BROWSER").is_none(),
-            "Playwright and Chromium are required"
+            "Playwright is required"
         );
-        eprintln!("skipping: Playwright or Chromium is unavailable");
+        eprintln!("skipping: Playwright is unavailable");
         return;
     }
     let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -29751,6 +30609,11 @@ fn a_survivor_no_attempt_ran_keeps_no_progress_when_the_budget_stops_it_alone() 
     };
     // The budget ends while the round alone waits for its server.
     project.write("support/slow-alone", "");
+    let (_, initial) = divided_id();
+    assert_eq!(
+        initial["weak"]["reach"], "reached",
+        "the worker's original hit is missing: {initial}"
+    );
     let stopped = project.supercov_with(
         &[
             "runs", "latest", "mutants", "test", "--json", "--budget", "60",
@@ -29760,6 +30623,11 @@ fn a_survivor_no_attempt_ran_keeps_no_progress_when_the_budget_stops_it_alone() 
     let said = stopped.stderr();
     let (id, divided) = divided_id();
     let context = format!("{divided}\n{}\n{said}", saved());
+    assert!(
+        !said.is_empty(),
+        "initial: {initial}\n{context}\n{}",
+        stopped.stdout()
+    );
     contains_all(
         &said,
         &[
@@ -31408,10 +32276,13 @@ fn a_large_playwright_plan_runs_in_a_small_heap() {
         "support/server.js",
         "import http from \"node:http\";\nimport { total } from \"../server/app.js\";\nhttp.createServer((request, response) => {\n  const url = new URL(request.url, \"http://local\");\n  response.end(String(total(Number(url.searchParams.get(\"n\")))));\n}).listen(Number(process.env.PORT));\n",
     );
+    // Playwright clears its output directory on startup and writes
+    // .last-run.json at exit. Keep each server's results separate so
+    // starting the next slot cannot remove the first one's directory.
     project.write(
         "playwright.config.js",
         &format!(
-            "const port = process.env.SLOT_PORT ?? \"{}\";\nexport default {{\n  testDir: \"tests\",\n  workers: 4,\n  reporter: \"line\",\n  use: {{ baseURL: `http://127.0.0.1:${{port}}` }},\n  webServer: {{ command: \"node support/server.js\", url: `http://127.0.0.1:${{port}}/?n=1`, reuseExistingServer: false, timeout: 20000, env: {{ PORT: port }} }},\n}};\n",
+            "const port = process.env.SLOT_PORT ?? \"{}\";\nexport default {{\n  testDir: \"tests\",\n  outputDir: `test-results/${{port}}`,\n  workers: 4,\n  reporter: \"line\",\n  use: {{ baseURL: `http://127.0.0.1:${{port}}` }},\n  webServer: {{ command: \"node support/server.js\", url: `http://127.0.0.1:${{port}}/?n=1`, reuseExistingServer: false, timeout: 20000, env: {{ PORT: port }} }},\n}};\n",
             ports[0]
         ),
     );
@@ -32645,9 +33516,28 @@ fn a_mutant_whose_work_keeps_rearming_after_the_tests_is_a_timeout() {
         "src/ticker.js",
         "export function tick(done) {\n  let n = 0;\n  const step = () => {\n    n++;\n    if (n < 3) {\n      setImmediate(step);\n    } else {\n      done(n);\n    }\n  };\n  setImmediate(step);\n}\n",
     );
+    // A worker can lose its time slice just as the test ends. Stall
+    // three turns so the entire 300 ms window expires before five ticks.
     project.write(
         "test/ticker.test.js",
-        "import { expect, it } from \"vitest\";\nimport { tick } from \"../src/ticker.js\";\nit(\"ticks\", async () => {\n  const seen = [];\n  tick((n) => seen.push(n));\n  for (let turn = 0; turn < 10; turn++) {\n    await new Promise((resolve) => setImmediate(resolve));\n  }\n  expect(seen.length).toBeLessThan(2);\n});\n",
+        r#"import { expect, it } from "vitest";
+import { tick } from "../src/ticker.js";
+it("ticks", async () => {
+  const seen = [];
+  tick((n) => seen.push(n));
+  for (let turn = 0; turn < 10; turn++) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  expect(seen.length).toBeLessThan(2);
+  const word = new Int32Array(new SharedArrayBuffer(4));
+  let left = 3;
+  function stall() {
+    Atomics.wait(word, 0, 0, 115);
+    if (--left) setImmediate(stall);
+  }
+  setImmediate(stall);
+});
+"#,
     );
     project.commit("ticker");
     project.supercov(&["--", "npx", "vitest", "run"]).succeeds();
@@ -32665,6 +33555,15 @@ fn a_mutant_whose_work_keeps_rearming_after_the_tests_is_a_timeout() {
             "0",
         ])
         .json();
+    // Forcing the condition false ends the ticker on its first turn.
+    // The same delay alone must not time this copy out.
+    let finite = listed["data"]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|mutant| mutant["id"] == "src/ticker.js:5:9-5:14:ConditionalExpression:false")
+        .unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!(finite["strong"]["status"], "survived", "{finite}");
     let endless = listed["data"]["mutants"]
         .as_array()
         .unwrap()

@@ -61,6 +61,9 @@ pub struct RustProbeLayout {
     /// with another token is another instrumentation's.
     #[serde(default)]
     pub token: String,
+    /// Host crates link one recorder library. Its code is a build input,
+    /// while only the project's sources can be coverage subjects.
+    pub native_collector: bool,
     /// Statements, functions and branch alternatives: what `hit` records.
     pub hits: Vec<String>,
     /// Statements that assert, and assertion sites in test code.
@@ -206,7 +209,7 @@ impl Drop for NumberingScope<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InsertionKind {
     End,
-    Direct,
+    Direct(Option<u32>),
     Start,
 }
 
@@ -547,15 +550,26 @@ fn blank(bytes: &mut [u8]) {
 fn push_direct(insertions: &mut Vec<Insertion>, offset: usize, text: String) {
     insertions.push(Insertion {
         offset,
-        kind: InsertionKind::Direct,
+        kind: InsertionKind::Direct(None),
         scope_len: 0,
         rank: 0,
         text,
     });
 }
 
+fn push_hit(insertions: &mut Vec<Insertion>, offset: usize, runtime_path: &str, ordinal: u32) {
+    insertions.push(Insertion {
+        offset,
+        kind: InsertionKind::Direct(Some(ordinal)),
+        scope_len: 0,
+        rank: 0,
+        text: format!("{runtime_path}::hit({ordinal});"),
+    });
+}
+
 fn apply_insertions(
     source: &str,
+    runtime_path: &str,
     insertions: Vec<Insertion>,
 ) -> Result<String, RustInstrumenterError> {
     if insertions
@@ -573,7 +587,7 @@ fn apply_insertions(
         left.offset.cmp(&right.offset).then_with(|| {
             let kind_order = |kind: InsertionKind| match kind {
                 InsertionKind::End => 0,
-                InsertionKind::Direct => 1,
+                InsertionKind::Direct(_) => 1,
                 InsertionKind::Start => 2,
             };
             kind_order(left.kind)
@@ -584,7 +598,7 @@ fn apply_insertions(
                         .cmp(&right.scope_len)
                         .then_with(|| right.rank.cmp(&left.rank))
                         .then_with(|| right_order.cmp(left_order)),
-                    InsertionKind::Direct => left_order.cmp(right_order),
+                    InsertionKind::Direct(_) => left_order.cmp(right_order),
                     InsertionKind::Start => right
                         .scope_len
                         .cmp(&left.scope_len)
@@ -593,10 +607,27 @@ fn apply_insertions(
                 })
         })
     });
-    let insertions = insertions
+    let mut insertions = insertions
         .into_iter()
         .map(|(_, insertion)| insertion)
         .collect::<Vec<_>>();
+
+    // Function entry and the first statement often run together. Only
+    // pair adjacent direct hits after all filtering and nesting, when
+    // nothing but whitespace can occur between them.
+    for index in 1..insertions.len() {
+        let (before, after) = insertions.split_at_mut(index);
+        let first = &mut before[index - 1];
+        let second = &mut after[0];
+        if let (InsertionKind::Direct(Some(a)), InsertionKind::Direct(Some(b))) =
+            (first.kind, second.kind)
+            && source[first.offset..second.offset].trim().is_empty()
+        {
+            first.text = format!("{runtime_path}::hit_pair({a}, {b});");
+            second.text.clear();
+            second.kind = InsertionKind::Direct(None);
+        }
+    }
 
     let mut output = source.to_owned();
     let mut index = insertions.len();
@@ -2391,8 +2422,8 @@ fn instrument_let_guards(
                         *atom,
                         *atom,
                         1,
-                        format!("{runtime_path}::condition(("),
-                        format!("), &mut {frame}, {position})"),
+                        format!("{runtime_path}::condition("),
+                        format!(", &mut {frame}, {position})"),
                     );
                 } else if position > 0 {
                     push_direct(
@@ -2515,18 +2546,38 @@ fn instrument_let_chain(
         ));
     }
 
-    let mark = format!("{runtime_path}::reached(&mut {frame}, 0);");
-    let record_false = format!("{runtime_path}::decision_chain(&mut {frame}, false, {table});");
-    let mut prefix = format!(
-        "{{ const {table}: &[(usize, u32, u32)] = &[{}]; let mut {frame} = {runtime_path}::DecisionFrame::new({}, {}); ",
-        operators.join(", "),
-        decision_ordinal(&id),
-        atoms.len()
-    );
-    if single_let {
-        prefix.push_str(&mark);
-        prefix.push(' ');
-    }
+    // A lone pattern's condition is exactly its outcome. Record it at the
+    // branch entry, without starting and resolving a chain on every turn.
+    // The loop's break marker still distinguishes an exit from a failed match.
+    let ordinal = decision_ordinal(&id);
+    let (mut prefix, mark, record_true, record_false) = if matches!(
+        condition,
+        ast::Expr::LetExpr(_)
+    ) {
+        (
+            "{ ".to_owned(),
+            String::new(),
+            format!("{runtime_path}::single_condition(true, {ordinal});"),
+            format!("{runtime_path}::single_condition(false, {ordinal});"),
+        )
+    } else {
+        let mark = format!("{runtime_path}::reached(&mut {frame}, 0);");
+        let mut prefix = format!(
+            "{{ const {table}: &[(usize, u32, u32)] = &[{}]; let mut {frame} = {runtime_path}::DecisionFrame::new({ordinal}, {}); ",
+            operators.join(", "),
+            atoms.len()
+        );
+        if single_let {
+            prefix.push_str(&mark);
+            prefix.push(' ');
+        }
+        (
+            prefix,
+            mark,
+            format!("{runtime_path}::decision_chain(&mut {frame}, true, {table});"),
+            format!("{runtime_path}::decision_chain(&mut {frame}, false, {table});"),
+        )
+    };
     if let Some(broke) = &broke {
         prefix.push_str(&format!("let mut {broke} = false; "));
     }
@@ -2564,8 +2615,8 @@ fn instrument_let_chain(
                 *atom,
                 *atom,
                 1,
-                format!("{runtime_path}::condition(("),
-                format!("), &mut {frame}, {index})"),
+                format!("{runtime_path}::condition("),
+                format!(", &mut {frame}, {index})"),
             );
         }
     });
@@ -2573,9 +2624,7 @@ fn instrument_let_chain(
     if broke.is_some() {
         entry.push_str(&format!(" {mark}"));
     }
-    entry.push_str(&format!(
-        " {runtime_path}::decision_chain(&mut {frame}, true, {table});"
-    ));
+    entry.push_str(&format!(" {record_true}"));
     push_direct(insertions, body_offset, entry);
     if let Some(broke) = &broke {
         for break_range in own_breaks(&body, label) {
@@ -2650,17 +2699,38 @@ fn instrument_decision(
     let id = stable_id(file, "decision", range, kind);
     let mut condition_ranges = Vec::new();
     RustObligationCollector::atomic_condition_ranges(condition, &mut condition_ranges);
+    // When the condition is the entire expression its value and the
+    // decision's outcome coincide. Keep the existing wrappers when the
+    // ranges differ so nested probes keep their evaluation order.
+    if condition_ranges.as_slice() == [range] {
+        push_wrapper(
+            insertions,
+            range,
+            range,
+            0,
+            format!(" {runtime_path}::single_condition("),
+            format!(", {})", decision_ordinal(&id)),
+        );
+        return true;
+    }
+    // A block is already one condition. In a larger expression keep the
+    // grouping so the parser cannot take the block for a whole statement.
+    let (open, close) = if matches!(kind, "if" | "while" | "match-guard") {
+        ("", "")
+    } else {
+        ("(", ")")
+    };
     push_wrapper(
         insertions,
         range,
         range,
         0,
         format!(
-            "({{ let mut {frame_name} = {runtime_path}::DecisionFrame::new({}, {}); {runtime_path}::decision((",
+            "{open}{{ let mut {frame_name} = {runtime_path}::DecisionFrame::new({}, {}); {runtime_path}::decision(",
             decision_ordinal(&id),
             condition_ranges.len()
         ),
-        format!("), &mut {frame_name}) }})"),
+        format!(", &mut {frame_name}) }}{close}"),
     );
     // Each condition's scope is the condition itself, so a wrapper that
     // started earlier and ends where this condition ends -- the left operand
@@ -2675,8 +2745,8 @@ fn instrument_decision(
                 atomic_range,
                 atomic_range,
                 1,
-                format!("{runtime_path}::condition(("),
-                format!("), &mut {frame_name}, {index})"),
+                format!("{runtime_path}::condition("),
+                format!(", &mut {frame_name}, {index})"),
             );
         });
     true
@@ -2826,10 +2896,11 @@ fn numbered_file(
                             range: TextRange,
                             id: String| {
         if !has_attrs {
-            push_direct(
+            push_hit(
                 insertions,
                 before_its_line(root, source, usize::from(range.start())),
-                format!("{runtime_path}::hit({});", hit_ordinal(&id)),
+                runtime_path,
+                hit_ordinal(&id),
             );
             return;
         }
@@ -2838,10 +2909,11 @@ fn numbered_file(
             return;
         };
         if let ast::Expr::BlockExpr(block) = &expression {
-            push_direct(
+            push_hit(
                 insertions,
                 block_entry(block),
-                format!("{runtime_path}::hit({});", hit_ordinal(&id)),
+                runtime_path,
+                hit_ordinal(&id),
             );
             return;
         }
@@ -3013,10 +3085,11 @@ fn numbered_file(
             function.syntax().text_range(),
             label.as_deref().unwrap_or(""),
         );
-        push_direct(
+        push_hit(
             &mut insertions,
             block_entry(&body),
-            format!("{runtime_path}::hit({});", hit_ordinal(&id)),
+            runtime_path,
+            hit_ordinal(&id),
         );
     }
 
@@ -3029,10 +3102,11 @@ fn numbered_file(
         }
         let id = stable_id(file, "function", closure.syntax().text_range(), "<closure>");
         if let ast::Expr::BlockExpr(block) = &body {
-            push_direct(
+            push_hit(
                 &mut insertions,
                 block_entry(block),
-                format!("{runtime_path}::hit({});", hit_ordinal(&id)),
+                runtime_path,
+                hit_ordinal(&id),
             );
         } else {
             let range = body.syntax().text_range();
@@ -3180,9 +3254,9 @@ fn numbered_file(
             left.syntax().text_range(),
             binary.syntax().text_range(),
             2,
-            format!("{runtime_path}::logical(("),
+            format!("{runtime_path}::logical("),
             format!(
-                "), {short_circuits_when}, {}, {})",
+                ", {short_circuits_when}, {}, {})",
                 hit_ordinal(&format!("{id}:short-circuit")),
                 hit_ordinal(&format!("{id}:evaluated"))
             ),
@@ -3221,8 +3295,8 @@ fn numbered_file(
             iterable.syntax().text_range(),
             iterable.syntax().text_range(),
             0,
-            format!("{runtime_path}::for_loop(("),
-            format!("), {zero}, {entered})"),
+            format!("{runtime_path}::for_loop("),
+            format!(", {zero}, {entered})"),
         );
     }
 
@@ -3298,9 +3372,9 @@ fn numbered_file(
             operand.syntax().text_range(),
             operand.syntax().text_range(),
             0,
-            format!("{runtime_path}::TryProbe::probe(("),
+            format!("{runtime_path}::TryProbe::probe("),
             format!(
-                "), {}, {})",
+                ", {}, {})",
                 hit_ordinal(&format!("{id}:continued")),
                 hit_ordinal(&format!("{id}:returned"))
             ),
@@ -3471,7 +3545,7 @@ fn numbered_file(
         let mut kept = Vec::with_capacity(insertions.len());
         let mut pending = insertions.into_iter();
         while let Some(insertion) = pending.next() {
-            if insertion.kind == InsertionKind::Direct {
+            if matches!(insertion.kind, InsertionKind::Direct(_)) {
                 if !strictly_inside(insertion.offset) {
                     kept.push(insertion);
                 }
@@ -3601,7 +3675,7 @@ fn numbered_file(
     let code = crate::fault::or(
         "rust-insertions",
         || Err(RustInstrumenterError::InvalidRange),
-        || apply_insertions(source, insertions),
+        || apply_insertions(source, runtime_path, insertions),
     )?;
     let code = if crate::fault::injected("rust-unparsable-transform") {
         format!("{code} {{")
@@ -3852,6 +3926,7 @@ mod __supercov_runtime_v1 {
         pub fn new(_: u32, _: usize) -> Self { Self }
     }
     pub fn hit(_: u32) {}
+    pub fn hit_pair(_: u32, _: u32) {}
     pub fn arms(_: &[u32], _: usize) {}
     pub fn logical(left: bool, _: bool, _: u32, _: u32) -> bool { left }
     pub fn for_loop<I: IntoIterator>(iterable: I, _: u32, _: u32) -> I::IntoIter {
@@ -3864,6 +3939,7 @@ mod __supercov_runtime_v1 {
     }
     impl<T> TryProbe for T {}
     pub fn condition<V: std::ops::Not<Output = bool>>(value: V, _: &mut DecisionFrame, _: usize) -> bool { !!value }
+    pub fn single_condition<V: std::ops::Not<Output = bool>>(value: V, _: u32) -> bool { !!value }
     pub fn decision(value: bool, _: &mut DecisionFrame) -> bool { value }
     pub fn reached(_: &mut DecisionFrame, _: usize) -> bool { true }
     pub fn decision_chain(_: &mut DecisionFrame, _: bool, _: &[(usize, u32, u32)]) {}
@@ -4335,7 +4411,7 @@ async fn async_adds() {
         );
         let tests = &transformed.code[transformed.code.find("#[cfg(test)]").unwrap()..];
         assert_eq!(tests.matches("::assertion(").count(), 2, "{tests}");
-        assert!(!tests.contains("::hit("), "{tests}");
+        assert!(!tests.contains("::hit"), "{tests}");
         assert!(!tests.contains("::logical("), "{tests}");
 
         // A whole test file the same way.
@@ -4347,7 +4423,7 @@ async fn async_adds() {
         .unwrap();
         assert!(file.manifest.points.is_empty());
         assert_eq!(file.manifest.assertion_sites.len(), 1);
-        assert!(!file.code.contains("::hit("));
+        assert!(!file.code.contains("::hit"));
     }
 
     #[test]
@@ -4606,7 +4682,7 @@ fn classify(value: Option<bool>, fallback: bool) -> bool {
         assert!(
             transformed
                 .code
-                .contains("::condition((inner), &mut __supercov_decision_")
+                .contains("::condition(inner, &mut __supercov_decision_")
         );
         assert!(
             transformed
@@ -4694,20 +4770,20 @@ fn main() {
         assert!(
             transformed
                 .code
-                .contains(", if ({ let mut __supercov_decision_")
+                .contains(", if  crate::__supercov_runtime_v1::single_condition(")
         );
         // `vec![x; n]`: the element takes probes as an array element would.
         assert!(
             transformed
                 .code
-                .contains("vec![if ({ let mut __supercov_decision_")
+                .contains("vec![if  crate::__supercov_runtime_v1::single_condition(")
         );
         // A standalone `matches!` is a decision; one that is already an `if`
         // condition's atom is not doubled.
         assert!(
             transformed
                 .code
-                .contains("let small = ({ let mut __supercov_decision_")
+                .contains("let small =  crate::__supercov_runtime_v1::single_condition(")
         );
         assert_eq!(
             transformed
@@ -4914,6 +4990,9 @@ fn main() {
         let transformed =
             instrument_rust_source("src/main.rs", source, "crate::__supercov_runtime_v1").unwrap();
         assert!(!transformed.code.contains("&& let"));
+        assert!(!transformed.code.contains("::decision_chain("));
+        assert!(transformed.code.contains("::single_condition(true,"));
+        assert!(transformed.code.contains("::single_condition(false,"));
         assert!(transformed.code.contains("__supercov_broke_"));
         assert_eq!(transformed.code.matches("= true; break").count(), 2);
         for edition in ["2021", "2024"] {
@@ -5149,7 +5228,7 @@ fn main() {
             instrument_rust_source("src/main.rs", source, "crate::__supercov_runtime_v1").unwrap();
         // The runtime `if` in `scaled` is still instrumented -- declining a
         // const initialiser must not decline the whole file.
-        assert!(transformed.code.contains("::decision("));
+        assert!(transformed.code.contains("::single_condition("));
         let ids = transformed
             .manifest
             .limitations
@@ -5353,7 +5432,7 @@ fn main() {
             "probe injected into a GlobalAlloc impl:\n{allocator}"
         );
         // ...while `classify`, right next to it, is still measured.
-        assert!(transformed.code.contains("::decision("));
+        assert!(transformed.code.contains("::single_condition("));
         let ids = transformed
             .manifest
             .limitations
@@ -5541,7 +5620,7 @@ fn main() {
             };
             assert_eq!(labels, expected, "{iterable}");
             // The adapter is given an ordinal for each outcome it may report.
-            assert!(transformed.code.contains("::for_loop(("), "{iterable}");
+            assert!(transformed.code.contains("::for_loop("), "{iterable}");
         }
     }
 
@@ -5657,11 +5736,11 @@ fn main() {
         let transformed =
             instrument_rust_source("src/main.rs", source, "crate::__supercov_runtime_v1").unwrap();
         for marker in [
-            "::logical((",
-            "::for_loop((",
+            "::logical(",
+            "::for_loop(",
             "::entered(&mut __supercov_loop_",
             "::zero_iterations(__supercov_loop_",
-            "::TryProbe::probe((",
+            "::TryProbe::probe(",
         ] {
             assert!(transformed.code.contains(marker), "{marker} missing");
         }
@@ -6243,7 +6322,7 @@ pub fn documented(value: i32) -> i32 {
         let insert = |offset| {
             let mut insertions = Vec::new();
             push_direct(&mut insertions, offset, "x".into());
-            apply_insertions("aé", insertions)
+            apply_insertions("aé", "crate::runtime", insertions)
         };
         assert_eq!(insert(1), Ok("axé".into()));
         assert_eq!(insert(3), Ok("aéx".into()));

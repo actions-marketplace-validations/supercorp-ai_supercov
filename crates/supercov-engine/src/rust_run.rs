@@ -11,17 +11,16 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    evidence_archive::write_archive,
     integrity::{ExplicitIntegrityInputs, FrontendIntegrityInputs, create_explicit_run_integrity},
     lifecycle::{
-        ProjectLock, finalize_published_run, publish_run, recover_abandoned_runs,
+        ProjectLock, finalize_published_run, publish_archived_run, recover_abandoned_runs,
         remove_stored_tree_deferred,
     },
     run_store::{InstrumentedBuildCache, RawEvidenceMetadata, RunMetadata, RunTimings},
     rust_build_cache::{
         read_rust_build_cache, rust_build_cache_key, rust_target_directory, write_rust_build_cache,
     },
-    rust_project::{PreparedRustProject, prepare_rust_project_for},
+    rust_project::{PreparedRustProject, prepare_with_compiler},
     rust_test_runner::run_prepared_rust_tests,
     workspace::{cached_workspace_path, prepare_cached_workspace, recover_cached_workspace},
 };
@@ -460,13 +459,19 @@ fn run_direct_rust_timed(
             .map_err(|error| error.to_string())?;
             // The target the command builds for decides which `#[cfg]` items
             // exist; when it cannot be read, every item is measured.
-            let cfg = crate::rust_test_runner::cargo_invocation(&workspace, command)
+            let (cfg, compiler) = crate::rust_test_runner::cargo_invocation(&workspace, command)
                 .ok()
                 .and_then(|invocation| {
-                    crate::rust_cargo_configuration::active_target_cfg(&workspace, &invocation)
+                    crate::rust_cargo_configuration::test_compilation(&workspace, &invocation)
                 })
-                .map(|values| crate::rust_instrumenter::TargetCfg::new(&values));
-            prepare_rust_project_for(&workspace, roots.as_ref(), cfg.as_ref())
+                .map(|(values, compiler)| {
+                    (
+                        Some(crate::rust_instrumenter::TargetCfg::new(&values)),
+                        compiler,
+                    )
+                })
+                .unwrap_or_default();
+            prepare_with_compiler(&workspace, roots.as_ref(), cfg.as_ref(), compiler)
                 .map_err(|error| error.to_string())?
         };
         project.target_directory = target_directory;
@@ -650,11 +655,29 @@ fn run_direct_rust_timed(
                 contents: serde_json::to_vec(&listed).expect("plain data serializes"),
             });
         }
-        let raw = write_archive(
-            crate::source_capture::append(entries, &source_inputs),
-            &archive_path,
-        )
-        .map_err(|error| error.to_string())?;
+        // A retry is still the same test. Count before moving the
+        // records into the analysis that runs beside compression.
+        let tests = run
+            .request
+            .raw_results
+            .iter()
+            .map(|result| result.test.as_str())
+            .collect::<BTreeSet<_>>()
+            .len();
+        let analysis_request = crate::coverage_report::ArchiveReportRequest {
+            archive_path: archive_path.clone(),
+            run_id: request.run_id.clone(),
+            generated_at: request.started_at.clone(),
+            integrity: Some(serde_json::to_value(&integrity).expect("plain data serializes")),
+            test_exit_code: crate::coverage_report::ExitCodeInput::Present(Some(run.exit_code)),
+            test_filter: None,
+        };
+        let (raw, archived) = crate::lifecycle::archive_and_analyze(
+            entries,
+            source_inputs.manifest(),
+            crate::rust_test_runner::archived_results(run.request.raw_results),
+            &analysis_request,
+        )?;
         remove_stored_tree_deferred(
             &root,
             &workspace
@@ -703,21 +726,14 @@ fn run_direct_rust_timed(
             measured_as: None,
             metrics: None,
         };
-        let run_directory =
-            publish_run(&root, &metadata, &archive_path).map_err(|error| error.to_string())?;
+        let run_directory = publish_archived_run(&root, &metadata, &archive_path, archived)
+            .map_err(|error| error.to_string())?;
         finalize_published_run(&root, &request.run_id).map_err(|error| error.to_string())?;
         Ok(RustRunOutcome::Run(Box::new(DirectRustRunResult {
             run_id: request.run_id.clone(),
             run_directory,
             exit_code: run.exit_code,
-            // Tests, not attempts: a retried test is still one test.
-            tests: run
-                .request
-                .raw_results
-                .iter()
-                .map(|result| result.test.as_str())
-                .collect::<std::collections::BTreeSet<_>>()
-                .len(),
+            tests,
             artifacts: run.artifacts,
             recovered_runs,
             metadata,

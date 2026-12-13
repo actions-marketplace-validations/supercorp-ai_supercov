@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{coverage_report::CoverageManifest, lifecycle::atomic_write, run_store::RunIntegrity};
 
-pub const RUST_BUILD_CACHE_SCHEMA_VERSION: u32 = 5;
+pub const RUST_BUILD_CACHE_SCHEMA_VERSION: u32 = 6;
 const CACHE_FILE: &str = ".supercov/rust-build-cache.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,7 +117,25 @@ fn safe_relative(value: &str) -> bool {
             .all(|component| matches!(component, std::path::Component::Normal(_)))
 }
 
-fn digest_files(root: &Path, files: &[String]) -> Option<String> {
+fn digest_inputs(
+    root: &Path,
+    files: &[String],
+    probes: &crate::rust_instrumenter::RustProbeLayout,
+) -> Option<String> {
+    let recorder = if probes.native_collector {
+        if !regular_directory(&root.join(".supercov"))
+            || !regular_directory(&root.join(crate::rust_runtime::COLLECTOR_DIR))
+        {
+            return None;
+        }
+        Some(crate::rust_runtime::collector_file(&probes.token))
+    } else {
+        None
+    };
+    digest_files(root, files.iter().chain(recorder.iter()))
+}
+
+fn digest_files<'a>(root: &Path, files: impl IntoIterator<Item = &'a String>) -> Option<String> {
     let mut digest = Sha256::new();
     for relative in files {
         if !safe_relative(relative) {
@@ -137,13 +155,32 @@ fn digest_files(root: &Path, files: &[String]) -> Option<String> {
     Some(format!("{:x}", digest.finalize()))
 }
 
+// Independent executables can each be hundreds of megabytes. Hash the
+// complete contents on both reads, with no more than four open at once.
+fn artifact_digest(path: &Path) -> std::io::Result<(u64, String)> {
+    // fault-site: rust-build-cache.open-artifact
+    let mut file = fs::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 128 * 1024];
+    let mut bytes = 0;
+    loop {
+        // fault-site: rust-build-cache.read-artifact
+        let read = fs::read_from(&mut file, &mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        bytes += read as u64;
+    }
+    Ok((bytes, format!("{:x}", hasher.finalize())))
+}
+
 fn fingerprint_artifacts(
     target_directory: &Path,
     artifacts: &[PathBuf],
 ) -> Result<Vec<RustArtifactFingerprint>, String> {
     let canonical_target = fs::canonicalize(target_directory).map_err(|error| error.to_string())?;
-    let mut fingerprints = Vec::new();
-    for artifact in artifacts {
+    let mut fingerprints = crate::threads::parallel_map_up_to(artifacts, 4, |artifact| {
         let artifact = fs::canonicalize(artifact).map_err(|error| error.to_string())?;
         let relative = artifact
             .strip_prefix(&canonical_target)
@@ -165,13 +202,15 @@ fn fingerprint_artifacts(
                 artifact.display()
             ));
         }
-        let bytes = fs::read(&artifact).map_err(|error| error.to_string())?;
-        fingerprints.push(RustArtifactFingerprint {
+        let (bytes, sha256) = artifact_digest(&artifact).map_err(|error| error.to_string())?;
+        Ok(RustArtifactFingerprint {
             path: relative,
-            bytes: bytes.len() as u64,
-            sha256: format!("{:x}", Sha256::digest(bytes)),
-        });
-    }
+            bytes,
+            sha256,
+        })
+    })
+    .into_iter()
+    .collect::<Result<Vec<_>, String>>()?;
     fingerprints.sort_by(|left, right| left.path.cmp(&right.path));
     fingerprints.dedup_by(|left, right| left.path == right.path);
     Ok(fingerprints)
@@ -181,7 +220,7 @@ fn artifacts_match(target_directory: &Path, expected: &[RustArtifactFingerprint]
     if expected.is_empty() || expected.windows(2).any(|pair| pair[0].path >= pair[1].path) {
         return false;
     }
-    expected.iter().all(|expected| {
+    crate::threads::parallel_map_up_to(expected, 4, |expected| {
         if !safe_relative(&expected.path) {
             return false;
         }
@@ -189,11 +228,15 @@ fn artifacts_match(target_directory: &Path, expected: &[RustArtifactFingerprint]
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             return false;
         };
-        if !metadata.file_type().is_file() || metadata.len() != expected.bytes {
+        if !metadata.file_type().is_file() {
             return false;
         }
-        fs::read(path).is_ok_and(|bytes| format!("{:x}", Sha256::digest(bytes)) == expected.sha256)
+        // The size and digest must describe the same bytes.
+        artifact_digest(&path)
+            .is_ok_and(|(bytes, digest)| bytes == expected.bytes && digest == expected.sha256)
     })
+    .into_iter()
+    .all(|matches| matches)
 }
 
 pub fn read_rust_build_cache(
@@ -217,7 +260,7 @@ pub fn read_rust_build_cache(
             .source_files
             .windows(2)
             .any(|pair| pair[0] >= pair[1])
-        || digest_files(workspace, &metadata.source_files).as_deref()
+        || digest_inputs(workspace, &metadata.source_files, &metadata.probes).as_deref()
             != Some(metadata.instrumented_source_sha256.as_str())
         || !artifacts_match(target_directory, &metadata.artifacts)
     {
@@ -242,7 +285,7 @@ pub fn write_rust_build_cache(
     let mut source_files = source_files.to_vec();
     source_files.sort();
     source_files.dedup();
-    let instrumented_source_sha256 = digest_files(workspace, &source_files)
+    let instrumented_source_sha256 = digest_inputs(workspace, &source_files, probes)
         .ok_or_else(|| "could not authenticate instrumented Rust sources".to_owned())?;
     let target_directory = rust_target_directory(project_root);
     let metadata = RustBuildCacheMetadata {
@@ -340,7 +383,8 @@ mod tests {
         assert_eq!(digest_files(&root, &["missing.rs".into()]), None);
         let target = root.join("target");
         fs::write(target.join("debug/bin"), "binary").unwrap();
-        fs::write(target.join("debug/other"), "other").unwrap();
+        let mut other = vec![7; 256 * 1024 + 1];
+        fs::write(target.join("debug/other"), &other).unwrap();
         fs::write(root.join("outside"), "x").unwrap();
         let fingerprints = fingerprint_artifacts(
             &target,
@@ -359,6 +403,22 @@ mod tests {
             ["debug/bin", "debug/other"]
         );
         assert!(artifacts_match(&target, &fingerprints));
+        assert_eq!(
+            fingerprints[1].sha256,
+            format!("{:x}", Sha256::digest(&other))
+        );
+        *other.last_mut().unwrap() = 0;
+        fs::write(target.join("debug/other"), &other).unwrap();
+        assert!(!artifacts_match(&target, &fingerprints));
+        *other.last_mut().unwrap() = 7;
+        fs::write(target.join("debug/other"), &other).unwrap();
+        assert!(artifacts_match(&target, &fingerprints));
+        assert!(
+            crate::fault::during("fs.read_from@2", || {
+                fingerprint_artifacts(&target, &[target.join("debug/other")])
+            })
+            .is_err()
+        );
         // Each step of fingerprinting that fails is refused: the target and
         // the artifact resolved, the artifact looked at and read; a file
         // that cannot be read is no digest.
@@ -366,7 +426,6 @@ mod tests {
             "fs.canonicalize",
             "fs.canonicalize@2",
             "fs.symlink_metadata",
-            "fs.read",
         ] {
             assert!(
                 crate::fault::during(fault, || {
