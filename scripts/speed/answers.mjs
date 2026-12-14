@@ -12,6 +12,7 @@
 // are replaced by stable names, and lists are sorted after that. A change meant
 // not to change what Supercov measures leaves two runs' files equal byte for
 // byte (docs/performance.md, "Prove a speed-up changes nothing").
+import { allMutants } from './mutant-pages.mjs';
 import { eventsOfColumns } from '../../runtime/javascript/snapshots.mjs';
 import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
@@ -114,7 +115,7 @@ function scrub(value, key) {
 const answers = {};
 // The mutants first: asking for them stores their summary, which the run's
 // summary then shows.
-answers.mutants = query(['mutants', '--limit', '0']);
+answers.mutants = allMutants(query);
 const summary = query([]);
 answers.summary = summary;
 for (const view of ['files', 'gaps', 'kinds', 'runners', 'scope']) answers[view] = query([view, '--limit', '0']);
@@ -172,6 +173,20 @@ for (const { path, text } of entries) {
     .replace(/^node_test-.*\.mcdc\.jsonl$/, 'node_test.mcdc.jsonl');
   if (/\.jsonl$/.test(path)) (answers.evidence[name] ??= []).push(...text.split('\n').filter(Boolean).map((line) => JSON.parse(line)));
   else (answers.evidence[name] ??= []).push(/\.json$/.test(path) ? JSON.parse(text) : text);
+}
+// Compare each event with its complete scope, in the order received.
+for (const entries of Object.values(answers.evidence)) {
+  for (const entry of entries) {
+    if (!Array.isArray(entry?.server)) continue;
+    let previous;
+    for (const record of entry.server) {
+      if (record.scope === 'previous') {
+        if (!previous) throw new Error('missing previous scope');
+        record.scope = previous;
+      }
+      previous = record.scope;
+    }
+  }
 }
 writeFileSync(out, `${JSON.stringify(scrub(answers), null, 1)}\n`);
 console.log(`${out}: ${files.length} files, ${Object.keys(answers.line).length} lines, ${Object.keys(answers.decision).length} decisions, ${tests.size} tests, ${entries.length} evidence entries`);
