@@ -8657,10 +8657,11 @@ fn node_test_reopens_a_large_local_attempt_with_all_its_phases() {
     use supercov_engine::evidence_archive::read_archive;
     let project = Project::empty("node-many-phases");
     project.write("package.json", r#"{"type":"module"}"#);
+    // The last assertion comes after the 262,144-event block boundary.
     let work = "  n++;\n".repeat(150);
     project.write(
         "src/value.js",
-        &format!("export function add(n) {{\n{work}  if (n % 2 === 0 && n < 214) {{\n    return n + 1;\n  }}\n  if (n === 277) {{\n    return -n;\n  }}\n  return n || 0;\n}}\n"),
+        &format!("export function add(n) {{\n{work}  if (n % 2 === 0 && n < 214) {{\n    return n + 1;\n  }}\n  if (n === 1949) {{\n    return -n;\n  }}\n  return n || 0;\n}}\n"),
     );
     project.write(
         "test/add.test.js",
@@ -8668,8 +8669,8 @@ fn node_test_reopens_a_large_local_attempt_with_all_its_phases() {
 import assert from 'node:assert/strict';
 import { add } from '../src/value.js';
 test('adds', () => {
-  for (let i = 0; i < 128; i++) {
-    const expected = i === 127 ? -277 : i + 150 + Number(i % 2 === 0 && i < 64);
+  for (let i = 0; i < 1800; i++) {
+    const expected = i === 1799 ? -1949 : i + 150 + Number(i % 2 === 0 && i < 64);
     assert.equal(add(i), expected);
   }
 });
@@ -8713,6 +8714,36 @@ test('adds', () => {
         .join(id)
         .join("query-index.v1.bin");
     let original = std::fs::read(&index).unwrap();
+    // Publication and rebuilding both use phase summaries. Check them
+    // against the full report too, including every vector and line relation.
+    {
+        use supercov_engine::{coverage_index, query_index, run_store};
+        let inventory = run_store::discover_runs(&project.root).unwrap();
+        let stored = run_store::select_run(&inventory, Some(id)).unwrap();
+        let report = run_store::analyze_stored_run(stored).unwrap();
+        let sections = coverage_index::coverage_index_sections(&report).unwrap();
+        // A caller can also supply one full view at a time. It should
+        // produce the same coverage sections, before any mutation data.
+        use coverage_index::{CoverageIndexError, CoverageViewId};
+        let streamed = coverage_index::coverage_index_sections_with_whole_passed(
+            [
+                (CoverageViewId::All, &report.view),
+                (CoverageViewId::Passed, &report.filters.passed),
+                (CoverageViewId::Failed, &report.filters.failed),
+            ]
+            .map(Ok::<_, CoverageIndexError>),
+            report.passed_is_whole,
+        )
+        .unwrap();
+        assert!(!streamed.is_empty() && sections.starts_with(&streamed));
+        let identity = run_store::query_index_identity(stored).unwrap();
+        let full = index.with_file_name("full-report.bin");
+        query_index::write_query_index(&sections, &identity, &full).unwrap();
+        assert!(
+            original == std::fs::read(full).unwrap(),
+            "publication differs from the full report"
+        );
+    }
     std::fs::remove_file(&index).unwrap();
     let summary = project.supercov(&["runs", id, "--json"]).json();
     assert_eq!(summary["data"]["transport"]["scopedServerRecords"], events);
@@ -8722,20 +8753,22 @@ test('adds', () => {
         "the archived observations rebuilt a different index"
     );
     // The branch is taken in 32 of the first 64 phases. No later
-    // occurrence of those probes may stand in for the other 96 phases.
+    // occurrence of those probes may stand in for the other 1768 phases.
     let reply = project
         .supercov(&["runs", id, "decision", "src/value.js:152", "--json"])
         .json();
-    let vectors = &reply["data"]["decisions"][0]["vectors"];
-    assert_eq!(vectors.as_array().map(Vec::len), Some(3), "{reply}");
+    // The phase lists can push the second and third vectors onto later pages.
+    let decision = &reply["data"]["decisions"][0];
+    assert_eq!(decision["totals"]["vectorObservations"], 3, "{reply}");
+    assert_eq!(decision["covered"], true, "{reply}");
     for (place, count) in [
-        ("src/value.js:2", 128),
-        ("src/value.js:151", 128),
+        ("src/value.js:2", 1800),
+        ("src/value.js:151", 1800),
         ("src/value.js:153", 32),
-        ("src/value.js:155", 96),
+        ("src/value.js:155", 1768),
         // Only the last assertion observes this hit, in the second block.
         ("src/value.js:156", 1),
-        ("src/value.js:158", 95),
+        ("src/value.js:158", 1767),
     ] {
         let line = project
             .supercov(&["runs", id, "line", place, "--json"])
@@ -20114,6 +20147,71 @@ fn the_nextest_runner_missing_what_it_needs_says_so() {
     );
 }
 
+#[test]
+fn nextest_attempts_that_claim_the_same_slot_keep_both_records() {
+    let project = Project::empty("nextest-collision");
+    project.write(
+        "runner-plan.json",
+        r#"{"token":"t","targets":[{"target":"native","underlying":null}]}"#,
+    );
+    let attempts = project.root.join("attempts");
+    std::fs::create_dir(&attempts).unwrap();
+    let first = "2ae19189-240a-433a-a31d-acc411fe8e1f:fixture::integration$tests::same#1";
+    let retry = "2ae19189-240a-433a-a31d-acc411fe8e1f:fixture::integration$tests::same#2";
+    // Repeating the identity forces a collision. The coordinator needs
+    // both records to diagnose a duplicate instead of losing one.
+    // The retry has its own identity and should need only one mkdir,
+    // even with those two directories present.
+    for (number, identity, fault) in [
+        ("1", first, ""),
+        ("1", first, ""),
+        ("2", retry, "__nextest-runner/fs.create_dir@2"),
+    ] {
+        project
+            .supercov_with(
+                &[
+                    "__nextest-runner",
+                    project.root.to_str().unwrap(),
+                    "native",
+                    "rustc",
+                    "--version",
+                ],
+                &[
+                    ("NEXTEST", "1"),
+                    ("NEXTEST_RUN_ID", "2ae19189-240a-433a-a31d-acc411fe8e1f"),
+                    ("NEXTEST_VERSION", "0.9.140"),
+                    ("NEXTEST_EXECUTION_MODE", "process-per-test"),
+                    ("NEXTEST_BINARY_ID", "fixture::integration"),
+                    ("NEXTEST_TEST_NAME", "tests::same"),
+                    ("NEXTEST_ATTEMPT", number),
+                    ("NEXTEST_TOTAL_ATTEMPTS", "2"),
+                    ("SUPERCOV_TEST_FAULT", fault),
+                    ("NEXTEST_ATTEMPT_ID", identity),
+                    ("NEXTEST_STRESS_CURRENT", "none"),
+                    ("NEXTEST_STRESS_TOTAL", "none"),
+                ],
+            )
+            .exits(0);
+    }
+    let entries = std::fs::read_dir(&attempts)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(entries.len(), 6);
+    let directories = entries.iter().filter(|p| p.is_dir()).collect::<Vec<_>>();
+    assert_eq!(directories.len(), 3);
+    let mut identities = Vec::new();
+    for directory in directories {
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(directory.with_extension("json")).unwrap())
+                .unwrap();
+        identities.push(record["runner_attempt_id"].as_str().unwrap().to_owned());
+        assert_eq!(record["evidence"], directory.to_str().unwrap());
+    }
+    identities.sort();
+    assert_eq!(identities, [first, first, retry]);
+}
+
 /// `--exact-attribution` goes before the command, and the run is the
 /// command's as any other.
 #[test]
@@ -20416,9 +20514,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
                 // An attempt's own start, the listing having passed.
                 "__nextest-runner/spawn#rust-owned-nextest.nextest-runner-inner",
                 "__nextest-runner/fs.read@1",
-                "__nextest-runner/fs.create_dir_all@1",
-                "__nextest-runner/fs.create_dir_all@2",
-                "__nextest-runner/fs.open_with@1",
+                "__nextest-runner/fs.create_dir@1",
                 "__nextest-runner/fs.write@1",
             ],
         );
