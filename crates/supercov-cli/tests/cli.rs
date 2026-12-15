@@ -3229,6 +3229,59 @@ fn a_match_guard_holding_a_let_is_measured_both_ways() {
     );
 }
 
+/// The test harness builds the library twice. Only the copy linked by
+/// the integration test includes the item behind cfg(not(test)).
+#[test]
+fn rust_reused_build_counts_the_code_of_the_selected_tests() {
+    let project = Project::empty("cfg-reuse");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"selected\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        "pub fn common() -> u32 { 4 }\n#[cfg(not(test))]\npub fn extra() -> u32 {\n    common() + 1\n}\n#[test]\nfn unit() { assert_eq!(common(), 4); }\n#[cfg(feature = \"never\")]\npub mod unused;\n",
+    );
+    project.write(
+        "tests/external.rs",
+        "#[test]\nfn external() { assert_eq!(selected::extra(), 5); }\n",
+    );
+    // A module Cargo never compiles stays outside the denominator even on reuse.
+    project.write("src/unused.rs", "pub fn unused() -> u32 { 99 }\n");
+    project.git(&["init", "-q"]);
+    let measure = |test| project.supercov(&["--", "cargo", "test", "--tests", "--", test]);
+    let first = measure("unit");
+    first.succeeds();
+    let excluded = "behind a #[cfg] no build compiled";
+    assert!(first.stderr().contains(excluded), "{}", first.stderr());
+    let lines = || {
+        project.supercov(&["runs", "latest", "--json"]).json()["data"]["coverage"]["lines"].clone()
+    };
+    let unit_lines = lines();
+    assert!(unit_lines["total"].as_u64().unwrap() > 0);
+    let reuse = |name| {
+        let run = measure(name);
+        run.succeeds();
+        let log = run.stderr();
+        assert!(
+            log.contains("reusing authenticated instrumented workspace"),
+            "{log}"
+        );
+        log
+    };
+    assert!(!reuse("external").contains(excluded));
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/lib.rs:4"])
+        .succeeds();
+    assert!(
+        line.contains("COVERED") && !line.contains("NOT COVERED") && line.contains("external"),
+        "{line}"
+    );
+    // Switching back must also omit the integration-only item again.
+    assert!(reuse("unit").contains(excluded));
+    assert_eq!(lines(), unit_lines);
+}
+
 /// A match arm behind a `#[cfg]` no build compiled stays in the match's
 /// table, and selecting a later arm passed over it. The first run counted
 /// that and then left the arm out of the denominator; the next run, which
@@ -8531,7 +8584,8 @@ import assert from 'node:assert/strict';
 import { sign } from '../src/value.js';
 test('positive', t => {
   t.after(() => assert.equal(sign(0), 0));
-  assert.equal(sign(2), 1);
+  assert.equal(sign(2) + sign(3), 2);
+  assert.equal(sign(4), 1);
 });
 "#,
     );
@@ -8575,6 +8629,13 @@ test('positive', t => {
             summary["data"]["transport"]["scopedServerRecords"],
             server.len() - 1
         );
+        // The two positive assertions hit the same statement. Both of
+        // their phases count, including when a probe repeats in the first.
+        let line = project
+            .supercov(&["runs", id, "line", "src/value.js:2", "--json"])
+            .json();
+        assert_eq!(line["data"]["totalTests"], 1, "{line}");
+        assert_eq!(line["data"]["totalPhases"], 3, "{line}");
         let vectors = project
             .supercov(&["runs", id, "decision", "src/value.js:2", "--json"])
             .json();
@@ -8587,6 +8648,101 @@ test('positive', t => {
         )
     };
     assert_eq!(measure("0"), measure("1"));
+}
+
+/// One test can have more observations than fit in a single event block.
+/// Every occurrence still names its own assertion after the run is read.
+#[test]
+fn node_test_reopens_a_large_local_attempt_with_all_its_phases() {
+    use supercov_engine::evidence_archive::read_archive;
+    let project = Project::empty("node-many-phases");
+    project.write("package.json", r#"{"type":"module"}"#);
+    let work = "  n++;\n".repeat(150);
+    project.write(
+        "src/value.js",
+        &format!("export function add(n) {{\n{work}  if (n % 2 === 0 && n < 214) {{\n    return n + 1;\n  }}\n  if (n === 277) {{\n    return -n;\n  }}\n  return n || 0;\n}}\n"),
+    );
+    project.write(
+        "test/add.test.js",
+        r#"import test from 'node:test';
+import assert from 'node:assert/strict';
+import { add } from '../src/value.js';
+test('adds', () => {
+  for (let i = 0; i < 128; i++) {
+    const expected = i === 127 ? -277 : i + 150 + Number(i % 2 === 0 && i < 64);
+    assert.equal(add(i), expected);
+  }
+});
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project
+        .supercov_with(
+            &["--", "node", "--test"],
+            &[("SUPERCOV_DURABLE_EVIDENCE_EACH_TEST", "0")],
+        )
+        .succeeds();
+    let run = project.supercov(&["runs", "--json"]).json();
+    let id = run["data"]["runs"][0]["id"].as_str().unwrap();
+    let entries = read_archive(
+        &project
+            .root
+            .join(".supercov/runs")
+            .join(id)
+            .join("evidence.raw.gz"),
+    )
+    .unwrap();
+    let result = entries
+        .iter()
+        .find(|e| e.path.ends_with(".mcdc.jsonl"))
+        .unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&result.contents).unwrap();
+    let blocks = record["server"]["blocks"].as_array().unwrap();
+    assert!(blocks.len() >= 2);
+    let events: usize = blocks
+        .iter()
+        .flat_map(|block| block["rows"].as_array().unwrap())
+        .map(|row| row[2].as_array().unwrap().len())
+        .sum();
+    // Publication uses the already parsed records. Make the CLI read the
+    // archive itself, including both repeated probes and the single final
+    // hit, and check the rebuilt index against the original.
+    let index = project
+        .root
+        .join(".supercov/runs")
+        .join(id)
+        .join("query-index.v1.bin");
+    let original = std::fs::read(&index).unwrap();
+    std::fs::remove_file(&index).unwrap();
+    let summary = project.supercov(&["runs", id, "--json"]).json();
+    assert_eq!(summary["data"]["transport"]["scopedServerRecords"], events);
+    let rebuilt = std::fs::read(&index).unwrap();
+    assert!(
+        original == rebuilt,
+        "the archived observations rebuilt a different index"
+    );
+    // The branch is taken in 32 of the first 64 phases. No later
+    // occurrence of those probes may stand in for the other 96 phases.
+    let reply = project
+        .supercov(&["runs", id, "decision", "src/value.js:152", "--json"])
+        .json();
+    let vectors = &reply["data"]["decisions"][0]["vectors"];
+    assert_eq!(vectors.as_array().map(Vec::len), Some(3), "{reply}");
+    for (place, count) in [
+        ("src/value.js:2", 128),
+        ("src/value.js:151", 128),
+        ("src/value.js:153", 32),
+        ("src/value.js:155", 96),
+        // Only the last assertion observes this hit, in the second block.
+        ("src/value.js:156", 1),
+        ("src/value.js:158", 95),
+    ] {
+        let line = project
+            .supercov(&["runs", id, "line", place, "--json"])
+            .json();
+        assert_eq!(line["data"]["totalTests"], 1, "{line}");
+        assert_eq!(line["data"]["totalPhases"], count, "{line}");
+    }
 }
 
 /// Work started in one test can arrive after its result was written.
@@ -18927,6 +19083,76 @@ pub fn between(n: u32) -> bool {
     assert!(!line.contains("line 5)"), "{line}");
 }
 
+#[cfg(unix)]
+#[test]
+fn shared_doctest_batches_only_assign_examples_that_run() {
+    let project = Project::empty("shared-doctest-batches");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = 'w'\nversion = '0.1.0'\nedition = '2021'\n[workspace]\n",
+    );
+    let mut source = String::new();
+    for n in 0..20 {
+        let mode = ["", "ignore", "no_run", "should_panic", "compile_fail"][n % 5];
+        let tail = match mode {
+            "should_panic" => "panic!(\"expected\");",
+            "compile_fail" => "w::missing();",
+            _ => "",
+        };
+        source += &format!(
+            "/// ```{mode}\n/// w::f{n}(); {tail}\n/// ```\npub fn f{n}() -> u32 {{\n    {n}\n}}\n\n"
+        );
+    }
+    project.write("src/lib.rs", &source);
+    project.write(".gitignore", "target/\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let args = ["--", "cargo", "test", "--doc", "-q"];
+    let ran = project.supercov_with(&args, &[("RUST_TEST_THREADS", "2")]);
+    assert_eq!(ran.code(), 0, "{}", ran.stderr());
+    assert!(
+        ran.stderr().contains("Rust coverage: 20 test(s)"),
+        "{}",
+        ran.stderr()
+    );
+    for n in 0..20 {
+        let query = format!("src/lib.rs:{}", 7 * n + 5);
+        let line = project
+            .supercov(&["runs", "latest", "line", &query])
+            .succeeds();
+        let own = format!("src/lib.rs - f{n} (line {})", 7 * n + 1);
+        if matches!(n % 5, 0 | 3) {
+            assert!(
+                line.contains(&own) && line.contains("(1 covering test)"),
+                "{line}"
+            );
+        } else {
+            assert!(!line.contains("src/lib.rs - f"), "{line}");
+        }
+    }
+
+    let wrapper = "env:SUPERCOV_DOCTEST_WRAPPER_ROOT/";
+    for (process, op, site) in [
+        (wrapper, "open_with", "launcher-open"),
+        (wrapper, "write_all", "launcher-write"),
+        (wrapper, "read", "batch-name.read"),
+        (wrapper, "read_dir", "list-invocations"),
+        (wrapper, "read_dir entry", "list-invocations"),
+        ("", "read_dir", "list-packages"),
+        ("", "read_dir entry", "list-packages"),
+    ] {
+        let site = format!("rust-owned-doctests.{site}");
+        let fault = format!("{process}fs.{op}#{site}");
+        let ran = project.supercov_with(
+            &args,
+            &[("RUST_TEST_THREADS", "2"), ("SUPERCOV_TEST_FAULT", &fault)],
+        );
+        let said = format!("{}{}", ran.stdout(), ran.stderr());
+        assert_ne!(ran.code(), 0, "{fault}: {said}");
+        assert!(fired_at(&said, &site), "{fault}: {said}");
+    }
+}
+
 #[test]
 fn doctests_of_one_large_file_keep_each_tests_own_lines() {
     let project = Project::empty("large-doctest-file");
@@ -19202,8 +19428,8 @@ fn the_doctest_runtool_records_each_binary_rustdoc_hands_it() {
             .contains("test fault at fs (rust-owned-doctests.doctest-runtool-inner.write-record-2"),
         "{output}"
     );
-    // A merged harness whose children's records went missing reports its
-    // cases without evidence.
+    // Losing the records must not turn a successful example into one
+    // that passed without ever running its instrumented code.
     let order = r#"["src/lib.rs - a (line 1)"]"#;
     let (ran, record) = runtool(
         "children-gone",
@@ -19211,16 +19437,28 @@ fn the_doctest_runtool_records_each_binary_rustdoc_hands_it() {
         "bin/harness",
         &[
             ("merged-order.json", order),
-            ("merged.sh", "rm -rf \"$SUPERCOV_DOCTEST_CHILD_DIR\"\n"),
+            ("merged.sh", "rmdir \"$SUPERCOV_DOCTEST_CHILD_DIR\"\n"),
             ("merged.out", "test src/lib.rs - a (line 1) ... ok\n"),
         ],
         "",
     );
-    ran.succeeds();
-    assert_eq!(
-        record,
-        serde_json::json!({"kind": "merged", "cases": [{"name": "src/lib.rs - a (line 1)", "status": "passed", "evidence": null}]})
-    );
+    ran.exits(101);
+    assert!(record.is_null());
+    // A quiet harness needs the wrapper's selection and source directory
+    // to tell ignored examples from compiled examples.
+    for (name, extra) in [
+        ("no-selection", None),
+        ("bad-selection", Some("not json")),
+        ("no-manifest", Some(order)),
+    ] {
+        let mut files = vec![("merged-order.json", order), ("merged.out", "")];
+        if let Some(selected) = extra {
+            files.push(("merged-selected.json", selected));
+        }
+        let (ran, record) = runtool(name, "merged", "bin/harness", &files, "");
+        ran.exits(101);
+        assert!(record.is_null());
+    }
     // A child ran for a case the harness never reported.
     let (ran, _) = runtool(
         "stray-child",
@@ -21921,21 +22159,22 @@ fn a_stored_query_that_cannot_read_its_runs_is_refused() {
 #[test]
 fn a_javascript_run_that_cannot_write_its_copy_says_so() {
     for (fault, file) in [
-        ("fs.rename@49", "strongNodeHost.mjs"),
-        ("fs.rename@50", "runtime.d.mts"),
-        ("fs.rename@51", "playwright.mjs"),
-        ("fs.rename@53", "playwright.config.mjs"),
-        ("fs.rename@54", "vitest.config.mjs"),
-        ("fs.rename@56", ".layout/src/cart.js.json"),
-        ("fs.rename@58", "vitestCommands.mjs"),
+        ("fs.rename@21", "nodeTypes.cjs"),
+        ("fs.rename@50", "strongNodeHost.mjs"),
+        ("fs.rename@51", "runtime.d.mts"),
+        ("fs.rename@52", "playwright.mjs"),
+        ("fs.rename@54", "playwright.config.mjs"),
+        ("fs.rename@55", "vitest.config.mjs"),
+        ("fs.rename@57", ".layout/src/cart.js.json"),
+        ("fs.rename@59", "vitestCommands.mjs"),
         ("fs.create_dir_all@13", ".authored/test"),
-        ("fs.rename@60", "test/cart.test.js"),
-        ("fs.rename@61", "authored-sources.json"),
-        ("fs.rename@62", "statement-exclusions.json"),
-        ("fs.rename@63", "mutants.json"),
-        ("fs.rename@64", "manifest.json"),
-        ("fs.rename@65", "instrumentation-complete"),
-        ("fs.rename@66", "injected fault at fs"),
+        ("fs.rename@61", "test/cart.test.js"),
+        ("fs.rename@62", "authored-sources.json"),
+        ("fs.rename@63", "statement-exclusions.json"),
+        ("fs.rename@64", "mutants.json"),
+        ("fs.rename@65", "manifest.json"),
+        ("fs.rename@66", "instrumentation-complete"),
+        ("fs.rename@67", "injected fault at fs"),
     ] {
         let project = Project::cart("js-copy-writes");
         project.write(".gitignore", "out/\nnode_modules/\n");
@@ -25689,6 +25928,21 @@ fn a_doctest_stand_ins_rustdoc_or_a_package_record_that_fails_is_named() {
             format!("{stand_in}fs.read#rust-owned-doctests.read-invocations@1"),
             "rust-owned-doctests.read-invocations",
         ),
+        (
+            "2024",
+            format!("{stand_in}fs.create_dir_all#rust-owned-doctests.create-listing"),
+            "rust-owned-doctests.create-listing",
+        ),
+        (
+            "2024",
+            format!("{stand_in}fs.read_dir#rust-owned-doctests.list-harnesses"),
+            "rust-owned-doctests.list-harnesses",
+        ),
+        (
+            "2024",
+            format!("{stand_in}fs.read_dir entry#rust-owned-doctests.list-harnesses"),
+            "rust-owned-doctests.list-harnesses",
+        ),
         // The stand-in's own path, and the merged harness runner's: each
         // resolves itself first.
         (
@@ -25700,6 +25954,16 @@ fn a_doctest_stand_ins_rustdoc_or_a_package_record_that_fails_is_named() {
             "2024",
             "__doctest-runner/fs.canonicalize@1".to_owned(),
             "canonicalize",
+        ),
+        (
+            "2024",
+            "__doctest-runner/fs.read_dir#rust-owned-doctests.list-children".to_owned(),
+            "rust-owned-doctests.list-children",
+        ),
+        (
+            "2024",
+            "__doctest-runner/fs.read_dir entry#rust-owned-doctests.list-children".to_owned(),
+            "rust-owned-doctests.list-children",
         ),
         // The merged harness's order, and a child's record, read back.
         (
