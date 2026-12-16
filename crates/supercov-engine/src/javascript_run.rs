@@ -1841,8 +1841,13 @@ fn run_javascript(
         test_exit_code: crate::coverage_report::ExitCodeInput::Present(Some(execution.exit_code)),
         test_filter: None,
     };
-    let (raw, archived) =
-        crate::lifecycle::archive_and_analyze(entries, manifest, parsed, &analysis_request)?;
+    let (raw, archived) = crate::lifecycle::archive_and_analyze(
+        entries,
+        manifest,
+        parsed,
+        Default::default(),
+        &analysis_request,
+    )?;
     // fault-site: javascript-run.run-javascript.remove-stored-tree-deferred-3
     remove_stored_tree_deferred(&root, &workspace.join(".supercov/evidence"))
         .map_err(|error| error.to_string())?;
@@ -2322,10 +2327,9 @@ fn builds(
             if crate::project_discovery::names_a_build(word) {
                 return true;
             }
-            match scripts
-                .get(word.trim_start_matches('-'))
-                .and_then(serde_json::Value::as_str)
-            {
+            // Flags such as node --test do not invoke the package's test
+            // script. That script may rebuild the files these jobs read.
+            match scripts.get(word).and_then(serde_json::Value::as_str) {
                 Some(script) if seen.insert(word.to_owned()) => builds(script, scripts, seen),
                 _ => false,
             }

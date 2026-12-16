@@ -306,6 +306,63 @@ fn a_rust_run_lists_cargo_mutants_mutants_and_runs_them_from_one_build() {
     assert_eq!(returned, "infected", "{probed}");
 }
 
+/// A prior timeout schedules a fresh attempt. A baseline, then an isolated
+/// control, must both pass before that attempt can decide the mutant.
+#[test]
+fn an_earlier_timeout_runs_again_and_can_now_be_killed() {
+    let project = Project::empty("rust-timeout-history");
+    let log = Project::empty("rust-timeout-controls");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"mini\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write("src/lib.rs", "pub fn inc(x: u32) -> u32 {\n    x + 1\n}\n");
+    project.write(".gitignore", "target\n.supercov\n");
+    project.write(
+        "tests/t.rs",
+        &format!(
+            r#"#[test]
+fn check() {{
+    if std::env::var_os("SUPERCOV_ACTIVE_MUTANT").is_none() {{
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).create(true).open({:?}).unwrap();
+        f.write_all(b"c").unwrap();
+    }}
+    let pair = [mini::inc(1), mini::inc(2)];
+    assert_eq!(pair, [2, 3]);
+}}
+"#,
+            log.root.join("controls")
+        ),
+    );
+    project.git(&["init", "-q"]);
+    project.commit("count increments");
+    let pass = |limit| {
+        project
+            .supercov_with(
+                &["mutants", "--json", "--", "cargo", "test"],
+                &[("SUPERCOV_MUTANT_HIT_LIMIT", limit)],
+            )
+            .json()
+    };
+    let before = pass("1");
+    let timeouts = before["summary"]["timeout"].as_u64().unwrap();
+    assert!(timeouts > 0, "{before}");
+    project.edit("tests/t.rs", "mini::inc(2)", "mini::inc(3)");
+    project.edit("tests/t.rs", "[2, 3]", "[2, 4]");
+    project.commit("exercise a different input");
+    log.write("controls", "");
+    let after = pass("0");
+    assert_eq!(after["summary"]["timeout"], 0, "{after}");
+    assert_eq!(after["summary"]["error"], 0, "{after}");
+    assert!(
+        after["summary"]["killed"].as_u64().unwrap() >= timeouts,
+        "{after}"
+    );
+    // One measurement, one shared baseline and a new control per timeout.
+    assert_eq!(log.read("controls").len() as u64, 2 + timeouts, "{after}");
+}
+
 /// Under `cargo nextest run` each test runs through nextest with the
 /// project's configuration: a test that needs what a setup script exports
 /// passes its baseline and kills the mutants it tells apart.
@@ -801,6 +858,114 @@ fn a_merged_rust_run_s_shards_run_under_its_parts_cargo_command() {
         .collect::<std::collections::BTreeMap<_, _>>();
     assert_eq!(verdicts, fresh);
     assert!(fresh.values().any(|status| status == "killed"), "{fresh:?}");
+}
+
+/// Only one of the two expressions survives cfg expansion. The return
+/// probe must see its value whichever expression the compiler kept.
+#[test]
+fn rust_return_probes_follow_the_compiled_tail() {
+    let project = Project::empty("rust-cfg-tail");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"tails\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\nalternate = []\n",
+    );
+    project.write(
+        "src/lib.rs",
+        r#"pub fn selected(n: Option<u32>) -> bool {
+    #![allow(unused_variables)]
+    #[cfg(not(feature = "alternate"))]
+    match n {
+        Some(_) => false,
+        None => true,
+    }
+    #[cfg(feature = "alternate")]
+    n.is_some()
+}
+#[test]
+fn selected_value() {
+    assert_eq!(selected(Some(3)), cfg!(feature = "alternate"));
+}
+"#,
+    );
+    for alternate in [false, true] {
+        let mut args = vec!["--", "cargo", "test", "--lib"];
+        if alternate {
+            args.extend(["--features", "alternate"]);
+        }
+        project
+            .supercov_with(&args, &[("SUPERCOV_MUTANTS", "1")])
+            .succeeds();
+        let reply = project
+            .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+            .json();
+        for value in [true, false] {
+            let suffix = format!(":FnValue:{value}");
+            let mutant = reply["data"]["mutants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"].as_str().unwrap().ends_with(&suffix))
+                .unwrap_or_else(|| panic!("no {suffix} in {reply}"));
+            if alternate == value {
+                // A matching return alone cannot rule out side effects.
+                assert_eq!(mutant["weak"]["code"], "returned-same", "{mutant}");
+                assert_eq!(mutant["status"], "unknown", "{mutant}");
+            } else {
+                assert_eq!(mutant["status"], "infected", "{mutant}");
+                assert_eq!(mutant["weak"]["code"], "returned-other", "{mutant}");
+            }
+        }
+    }
+}
+
+/// The shift count has no say in the width of the shifted value. A
+/// separate evaluation of either operand as i32 panics for a shift of 40.
+#[test]
+fn rust_value_probes_keep_the_width_of_a_shift() {
+    let project = Project::empty("rust-shift-width");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"masks\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        r#"pub fn mask(n: u8) -> u64 {
+    (1 << n) - 1
+}
+pub fn low(n: u8) -> u64 {
+    (1 >> n) + 1
+}
+pub fn wide(n: u64) -> u64 {
+    (1u64 << n) + (2 + n)
+}
+#[test]
+fn shifts() {
+    assert_eq!(mask(40), (1u64 << 40) - 1);
+    assert_eq!(low(40), 1);
+    assert_eq!(wide(40), (1u64 << 40) + 42);
+}
+"#,
+    );
+    project
+        .supercov_with(
+            &["--", "cargo", "test", "--lib"],
+            &[("SUPERCOV_MUTANTS", "1")],
+        )
+        .succeeds();
+    let tested = project
+        .supercov(&["runs", "latest", "mutants", "test", "--json"])
+        .json();
+    assert_eq!(tested["summary"]["error"], 0, "{tested}");
+    let listed = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+        .json();
+    for id in [
+        "src/lib.rs:2:8-2:10:BinaryOperator:>>",
+        "src/lib.rs:5:8-5:10:BinaryOperator:<<",
+    ] {
+        let shift = strong_of(&listed, id);
+        assert_eq!(shift["status"], "killed", "{shift}");
+    }
 }
 
 #[test]
