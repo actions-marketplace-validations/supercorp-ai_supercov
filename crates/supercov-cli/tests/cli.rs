@@ -20650,14 +20650,44 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
         &["spawn#rust-test-runner.list-tests@2 => rust-test-runner.list-tests"],
     );
     if nextest_installed() {
+        #[cfg(unix)]
+        each_step_of_a_run_fails_in(
+            share,
+            "own-step-nextest-native",
+            small_crate,
+            &["--", "cargo", "nextest", "run"],
+            &[
+                "nextest-socket-directory",
+                "nextest-socket-bind",
+                "nextest-socket-pair",
+                "nextest-socket-poll",
+                "nextest-socket-accept",
+                "nextest-socket-timeout",
+                "nextest-socket-read",
+                "nextest-socket-write",
+                "fs.open_with#rust-owned-nextest.open-launcher => rust-owned-nextest.open-launcher",
+                "fs.write_all#rust-owned-nextest.write-launcher => rust-owned-nextest.write-launcher",
+                "fs.read#rust-owned-nextest.read-exit => rust-owned-nextest.read-exit",
+                "spawn#child-signal-guard.status => child-signal-guard.status",
+            ],
+        );
         // Nextest's runner fails the attempt, and nextest exits 100.
         each_step_of_a_run_fails_in(
             share,
             "own-step-nextest",
-            small_crate,
+            |project| {
+                small_crate(project);
+                #[cfg(unix)]
+                project.write(
+                    ".cargo/config.toml",
+                    "[target.'cfg(unix)']\nrunner = \"env\"\n",
+                );
+            },
             &["--", "cargo", "nextest", "run"],
             &[
                 "fs.write#rust-owned-nextest.write-plan => rust-owned-nextest.write-plan",
+                "fs.write#rust-owned-nextest.write-graph => rust-owned-nextest.write-graph",
+                "fs.write#rust-owned-nextest.write-binaries => rust-owned-nextest.write-binaries",
                 // The attempts' directory, Supercov's own path, Cargo's
                 // runner configuration resolved, the attempts listed and
                 // read, an attempt's evidence listed.
@@ -23380,6 +23410,93 @@ fn a_nextest_run_from_a_supercov_whose_path_is_not_utf_8_says_so() {
         said.contains("the Supercov executable path is not UTF-8") && !said.contains("panicked"),
         "{said}"
     );
+}
+
+/// A build script that always runs exposes a second Cargo build even when
+/// rustc could reuse its files. The retry must run the same binary as the
+/// first attempt, with the chosen package, feature and test filter.
+#[test]
+fn nextest_runs_the_build_it_listed() {
+    if !nextest_installed() {
+        return;
+    }
+    let project = Project::empty("nextest-single-build");
+    let log = Project::empty("nextest-build-count");
+    let count = log.root.join("count");
+    project.write(
+        "Cargo.toml",
+        "[workspace]\nmembers=['chosen','other']\nresolver='2'\n",
+    );
+    project.write(
+        "other/Cargo.toml",
+        "[package]\nname='other'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    project.write(
+        "other/src/lib.rs",
+        "compile_error!(\"unselected package\");\n",
+    );
+    project.write(
+        "chosen/Cargo.toml",
+        "[package]\nname='chosen'\nversion='0.1.0'\nedition='2021'\n[features]\nactive=[]\n",
+    );
+    project.write(
+        "chosen/build.rs",
+        r#"fn main() {
+    use std::io::Write;
+    println!("cargo:rerun-if-changed=absent");
+    let mut out = std::fs::OpenOptions::new().create(true).append(true)
+        .open(std::env::var_os("BUILD_LOG").unwrap()).unwrap();
+    writeln!(out,"build").unwrap();
+}
+"#,
+    );
+    project.write(
+        "chosen/src/lib.rs",
+        r#"#[cfg(feature="active")]
+pub fn double(n:u32) -> u32 { n*2 }
+"#,
+    );
+    project.write(
+        "chosen/tests/one.rs",
+        r#"#[test]
+fn selected() {
+    assert_eq!(chosen::double(2),4);
+    assert_eq!(std::env::var("NEXTEST_ATTEMPT").unwrap(),"2");
+}
+#[test]
+fn skipped() { panic!("filtered out") }
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let ran = project.supercov_with(
+        &[
+            "--",
+            "cargo",
+            "nextest",
+            "run",
+            "-p",
+            "chosen",
+            "-Factive",
+            "--config",
+            "net.offline=true",
+            "--offline",
+            "--test=one",
+            "--retries",
+            "1",
+            "--test-threads=1",
+            "-E",
+            "test(=selected)",
+        ],
+        &[("BUILD_LOG", count.to_str().unwrap())],
+    );
+    ran.succeeds();
+    assert!(
+        ran.stderr().contains("failed on attempt 1"),
+        "{}",
+        ran.stderr()
+    );
+    assert_eq!(log.read("count"), "build\n");
 }
 
 /// A nextest run refuses an option it cannot tell the selected tests from,
@@ -27510,6 +27627,109 @@ fn a_copied_source_that_cannot_be_pruned_stays_in_the_copy() {
             "fs.rename#workspace.prune-cached-workspace-sources.remove-scratch-tree-deferred"
         ) > 0
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn node_test_background_work_belongs_to_the_worker_file() {
+    let project = Project::empty("node-worker-file");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write(".gitignore", ".supercov/\n");
+    project.write("src/fee.js", "export function fee(n) { return n * 2; }\n");
+    for (name, body) in [
+        (
+            "load",
+            "const result = fee(3); test('checks', () => assert.equal(result, 6)); test('other', () => {});",
+        ),
+        (
+            "direct",
+            "test('direct', () => assert.equal(fee(3), 6)); test('sibling', () => {});",
+        ),
+        ("unrelated", "test('unrelated', () => {});"),
+    ] {
+        project.write(&format!("test/{name}.test.js"),
+            &format!("import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {{ fee }} from '../src/fee.js';\n{body}\n"));
+    }
+    project
+        .supercov_with(&["--", "node", "--test"], &[("SUPERCOV_MUTANTS", "1")])
+        .succeeds();
+    let reply = project
+        .supercov(&["runs", "latest", "mutants", "test", "--plan", "--json"])
+        .json();
+    let mutant = reply["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["mutator"] == "ArithmeticOperator")
+        .unwrap_or_else(|| panic!("{reply}"));
+    let mut names = mutant["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|candidate| {
+            reply["tests"][candidate["test"].as_u64().unwrap() as usize]["name"]
+                .as_str()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, ["checks", "direct", "other", "sibling"], "{mutant}");
+    // A torn final record could hide a second hit. Even if the other
+    // records are intact, the worker selection must stay broad.
+    let mut original = Vec::new();
+    rewrite_evidence(&project, |entries| {
+        original.clone_from(entries);
+        let journal = entries
+            .iter_mut()
+            .find(|e| e.path.starts_with("server/background/") && e.path.ends_with(".jsonl"))
+            .unwrap();
+        journal.contents.extend_from_slice(b"\n{\n");
+    });
+    let damaged = project
+        .supercov(&["runs", "latest", "mutants", "test", "--plan", "--json"])
+        .json();
+    let fallback = damaged["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == mutant["id"])
+        .unwrap_or_else(|| panic!("{damaged}"));
+    assert_eq!(
+        fallback["candidates"].as_array().unwrap().len(),
+        5,
+        "{damaged}"
+    );
+
+    rewrite_evidence(&project, |entries| *entries = original);
+    let result = project
+        .supercov(&["runs", "latest", "mutants", "test", "--json"])
+        .json();
+    assert_eq!(result["summary"]["error"], 0, "{result}");
+    assert!(
+        result["summary"]["killed"].as_u64().unwrap() > 0,
+        "{result}"
+    );
+    // The test runner's environment reaches commands the worker spawns.
+    // The nested process has its own background writer, not the file's.
+    project.write(
+        "child.js",
+        "import 'node:test'; import { fee } from './src/fee.js'; fee(4);\n",
+    );
+    project.write("test/unrelated.test.js",
+        "import test from 'node:test'; import { execFileSync } from 'node:child_process'; test('unrelated', () => execFileSync(process.execPath, ['child.js']));\n");
+    project
+        .supercov_with(&["--", "node", "--test"], &[("SUPERCOV_MUTANTS", "1")])
+        .succeeds();
+    let broad = project
+        .supercov(&["runs", "latest", "mutants", "test", "--plan", "--json"])
+        .json();
+    let same = broad["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == mutant["id"])
+        .unwrap();
+    assert_eq!(same["candidates"].as_array().unwrap().len(), 5, "{broad}");
 }
 
 /// `mutants test --plan`: a mutant no test infected is decided without
@@ -32566,6 +32786,20 @@ fn a_playwright_test_takes_a_mutant_first_and_a_cold_failure_runs_again() {
     );
 }
 
+// The verdict comes before optional diagnostics such as "past a stall".
+// A harness may prefix the reporter line with the slot that emitted it.
+#[cfg(unix)]
+fn playwright_passing_titles(log: &str, mutant: &str) -> Vec<String> {
+    let prefix = format!("[supercov] {mutant}: \"");
+    log.lines()
+        .filter_map(|line| {
+            let (_, attempt) = line.split_once(&prefix)?;
+            let (title, _) = attempt.rsplit_once("\" lives")?;
+            Some(title.to_owned())
+        })
+        .collect()
+}
+
 /// A pass its budget stopped keeps, for each mutant it left open, the
 /// candidates that already passed with it, and the next pass resumes there:
 /// in a spec file with a serial describe of six tests that each wait for
@@ -32698,17 +32932,6 @@ fn a_playwright_pass_resumes_where_its_budget_stopped_it() {
     let loaded = on_line(1);
     assert_eq!(loaded.len(), 1, "{plan}");
     let loaded = loaded[0]["id"].as_str().unwrap().to_owned();
-    // Each attempt's line: `<mutant>: "<test>" lives`, with the command's
-    // output (SUPERCOV_VERBOSE).
-    let lives = |said: &str| {
-        said.lines()
-            .filter_map(|line| line.split("[supercov] ").nth(1))
-            .filter(|line| {
-                line.starts_with(&format!("{loaded}: \"")) && line.contains("\" lives (")
-            })
-            .map(|line| line.split('"').nth(1).unwrap().to_owned())
-            .collect::<Vec<_>>()
-    };
     let mut log = String::new();
     let mut ran = Vec::new();
     let mut resumed_from = std::collections::BTreeSet::new();
@@ -32770,7 +32993,7 @@ fn a_playwright_pass_resumes_where_its_budget_stopped_it() {
             }
         }
         log.push_str(&format!("--- saved\n{}\n", saved()));
-        let lived = lives(&said);
+        let lived = playwright_passing_titles(&said, &loaded);
         // No candidate it passed before runs again.
         for title in &lived {
             assert!(!before.contains(title), "{title} ran again\n{log}");
@@ -32986,14 +33209,15 @@ fn a_playwright_mutant_runs_its_first_tier_before_the_rest() {
         "is ready, after a while",
         "{log}"
     );
-    // The flag's tier ran before the rest: 32 candidates let it live before
-    // the slow test ran with it.
-    let flag_id = flag["id"].as_str().unwrap();
-    let lived = log
-        .lines()
-        .filter(|line| line.contains(&format!("{flag_id}: \"")) && line.contains("\" lives ("))
-        .count();
-    assert_eq!(lived, 33, "{log}");
+    // All 32 first-tier candidates and the remaining quick test passed
+    // with the flag changed before the slow test caught it.
+    let mut lived = playwright_passing_titles(&log, flag["id"].as_str().unwrap());
+    lived.sort();
+    let mut expected = (1..=33)
+        .map(|step| format!("loads {step}"))
+        .collect::<Vec<_>>();
+    expected.sort();
+    assert_eq!(lived, expected, "{log}");
     // A pass that stopped after the survivor's first tier: what it passed
     // is kept, and no verdict.
     let mut document: serde_json::Value =
@@ -33166,11 +33390,13 @@ fn a_playwright_pass_with_serial_files_stops_at_its_budget() {
     );
     // Two slots, each a `playwright test` of its own share with its own
     // server; each lists its share first, as a harness that shares tests out
-    // does.
+    // does. Start both without waiting for a verdict. Otherwise the second
+    // process group can still be starting when the budget expires, long
+    // after the command began. The next test checks the order of the slots.
     project.write(
         "harness.mjs",
         &format!(
-            "import {{ spawn, spawnSync }} from \"node:child_process\";\n// Like a harness that tears its slots down itself: a termination does not\n// end it, and each slot is in a process group of its own.\nprocess.on(\"SIGTERM\", () => console.log(\"[harness] told to stop; waiting for the slots\"));\nconst slots = [[{}, \"tests/serial.spec.js\"], [{}, \"tests/zz-other.spec.js\"]];\n// The second slot starts first, and the first (the one given the serial file)\n// once the second has run a mutant: what the second takes of the serial file\n// is then the same however fast either starts.\nlet release;\nconst secondRan = new Promise((resolve) => {{\n  release = resolve;\n  setTimeout(resolve, 60_000);\n  // Measuring, nothing waits.\n  if (!process.env.SUPERCOV_STRONG_PLAN) resolve();\n}});\nconst run = ([port, file], at) => {{\n  const env = {{ ...process.env, SLOT_PORT: String(port) }};\n  const listed = spawnSync(\"npx\", [\"playwright\", \"test\", \"--list\", file], {{ env, encoding: \"utf8\" }});\n  for (const line of listed.stdout.split(\"\\n\")) if (line.includes(\".spec.js\")) console.log(`[list ${{at + 1}}] ${{line}}`);\n  return new Promise((done) => {{\n    const child = spawn(\"npx\", [\"playwright\", \"test\", file], {{ env, detached: true }});\n    const say = (chunk) => {{\n      for (const line of String(chunk).split(\"\\n\")) {{\n        if (!line.trim()) continue;\n        console.log(`[slot ${{at + 1}}] ${{line}}`);\n        if (at === 1 && line.includes('\" lives (')) release();\n      }}\n    }};\n    child.stdout.on(\"data\", say);\n    child.stderr.on(\"data\", say);\n    child.on(\"close\", (code) => {{\n      release();\n      done(code ?? 1);\n    }});\n  }});\n}};\nconst codes = await Promise.all([secondRan.then(() => run(slots[0], 0)), run(slots[1], 1)]);\nprocess.exit(Math.max(...codes));\n",
+            "import {{ spawn, spawnSync }} from \"node:child_process\";\n// Like a harness that tears its slots down itself: a termination does not\n// end it, and each slot is in a process group of its own.\nprocess.on(\"SIGTERM\", () => console.log(\"[harness] told to stop; waiting for the slots\"));\nconst slots = [[{}, \"tests/serial.spec.js\"], [{}, \"tests/zz-other.spec.js\"]];\nconst run = ([port, file], at) => {{\n  const env = {{ ...process.env, SLOT_PORT: String(port) }};\n  const listed = spawnSync(\"npx\", [\"playwright\", \"test\", \"--list\", file], {{ env, encoding: \"utf8\" }});\n  for (const line of listed.stdout.split(\"\\n\")) if (line.includes(\".spec.js\")) console.log(`[list ${{at + 1}}] ${{line}}`);\n  return new Promise((done) => {{\n    const child = spawn(\"npx\", [\"playwright\", \"test\", file], {{ env, detached: true }});\n    const say = (chunk) => {{\n      for (const line of String(chunk).split(\"\\n\")) {{\n        if (!line.trim()) continue;\n        console.log(`[slot ${{at + 1}}] ${{line}}`);\n      }}\n    }};\n    child.stdout.on(\"data\", say);\n    child.stderr.on(\"data\", say);\n    child.on(\"close\", (code) => {{\n      done(code ?? 1);\n    }});\n  }});\n}};\nconst codes = await Promise.all(slots.map(run));\nprocess.exit(Math.max(...codes));\n",
             ports[0], ports[1]
         ),
     );
@@ -33204,6 +33430,13 @@ fn a_playwright_pass_with_serial_files_stops_at_its_budget() {
     let took = started.elapsed();
     let said = format!("{}\n{}", out.stdout(), out.stderr());
     eprintln!("budget {budget} s; the command took {took:?}");
+    assert_eq!(out.code(), 0, "{said}");
+    for port in &ports {
+        assert!(
+            std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port.number())).is_err(),
+            "a server still listens on {port}\n{said}"
+        );
+    }
     assert!(
         took < std::time::Duration::from_secs(budget + 15),
         "took {took:?}\n{said}"
@@ -33281,7 +33514,7 @@ fn a_playwright_serial_file_is_spread_over_the_harness_s_slots() {
     project.write(
         "harness.mjs",
         &format!(
-            "import {{ spawn, spawnSync }} from \"node:child_process\";\nconst slots = [[{}, \"tests/serial.spec.js\"], [{}, \"tests/zz-other.spec.js\"]];\n// The second slot starts first, and the first (the one given the serial file)\n// once the second has run a mutant: what the second takes of the serial file\n// is then the same however fast either starts.\nlet release;\nconst secondRan = new Promise((resolve) => {{\n  release = resolve;\n  setTimeout(resolve, 60_000);\n  // Measuring, nothing waits.\n  if (!process.env.SUPERCOV_STRONG_PLAN) resolve();\n}});\nconst run = ([port, file], at) => {{\n  const env = {{ ...process.env, SLOT_PORT: String(port) }};\n  const listed = spawnSync(\"npx\", [\"playwright\", \"test\", \"--list\", file], {{ env, encoding: \"utf8\" }});\n  for (const line of listed.stdout.split(\"\\n\")) if (line.includes(\".spec.js\")) console.log(`[list ${{at + 1}}] ${{line}}`);\n  return new Promise((done) => {{\n    const child = spawn(\"npx\", [\"playwright\", \"test\", file], {{ env }});\n    const say = (chunk) => {{\n      for (const line of String(chunk).split(\"\\n\")) {{\n        if (!line.trim()) continue;\n        console.log(`[slot ${{at + 1}}] ${{line}}`);\n        if (at === 1 && line.includes('\" lives (')) release();\n      }}\n    }};\n    child.stdout.on(\"data\", say);\n    child.stderr.on(\"data\", say);\n    child.on(\"close\", (code) => {{\n      release();\n      done(code ?? 1);\n    }});\n  }});\n}};\nconst codes = await Promise.all([secondRan.then(() => run(slots[0], 0)), run(slots[1], 1)]);\nprocess.exit(Math.max(...codes));\n",
+            "import {{ spawn, spawnSync }} from \"node:child_process\";\nconst slots = [[{}, \"tests/serial.spec.js\"], [{}, \"tests/zz-other.spec.js\"]];\n// The second slot starts first, and the first (the one given the serial file)\n// once the second has run a mutant: what the second takes of the serial file\n// is then the same however fast either starts.\nlet release;\nconst secondRan = new Promise((resolve) => {{\n  release = resolve;\n  setTimeout(resolve, 60_000);\n  // Measuring, nothing waits.\n  if (!process.env.SUPERCOV_STRONG_PLAN) resolve();\n}});\nconst run = ([port, file], at) => {{\n  const env = {{ ...process.env, SLOT_PORT: String(port) }};\n  const listed = spawnSync(\"npx\", [\"playwright\", \"test\", \"--list\", file], {{ env, encoding: \"utf8\" }});\n  for (const line of listed.stdout.split(\"\\n\")) if (line.includes(\".spec.js\")) console.log(`[list ${{at + 1}}] ${{line}}`);\n  return new Promise((done) => {{\n    const child = spawn(\"npx\", [\"playwright\", \"test\", file], {{ env }});\n    const say = (chunk) => {{\n      for (const line of String(chunk).split(\"\\n\")) {{\n        if (!line.trim()) continue;\n        console.log(`[slot ${{at + 1}}] ${{line}}`);\n        if (at === 1 && line.includes('\" lives')) release();\n      }}\n    }};\n    child.stdout.on(\"data\", say);\n    child.stderr.on(\"data\", say);\n    child.on(\"close\", (code) => {{\n      release();\n      done(code ?? 1);\n    }});\n  }});\n}};\nconst codes = await Promise.all([secondRan.then(() => run(slots[0], 0)), run(slots[1], 1)]);\nprocess.exit(Math.max(...codes));\n",
             ports[0], ports[1]
         ),
     );
@@ -33355,12 +33588,7 @@ fn a_playwright_serial_file_is_spread_over_the_harness_s_slots() {
         let id = mutant["id"].as_str().unwrap();
         assert_eq!(mutant["strong"]["status"], "survived", "{context}");
         assert_eq!(mutant["strong"]["tests"], 5, "{context}");
-        let mut ran = said
-            .lines()
-            .filter_map(|line| line.split("[supercov] ").nth(1))
-            .filter(|line| line.starts_with(&format!("{id}: \"")) && line.contains("\" lives ("))
-            .map(|line| line.split('"').nth(1).unwrap().to_owned())
-            .collect::<Vec<_>>();
+        let mut ran = playwright_passing_titles(&said, id);
         ran.sort();
         assert_eq!(
             ran,
