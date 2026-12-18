@@ -646,6 +646,59 @@ fn nextest_shared_option(argument: &str) -> Option<(NextestOption, bool)> {
     }
 }
 
+/// Keep test names and nextest filters out of the build key. Walk whole
+/// options so a value that looks like a test name stays with its flag.
+/// Leave opaque wrappers and unrecognized options keyed on the full command.
+pub(crate) fn rust_build_command(command: &[String]) -> Option<String> {
+    if executable_name(command.first()?) != "cargo" {
+        return None;
+    }
+    let start = 1 + usize::from(command.get(1)?.starts_with('+'));
+    let nextest = command
+        .get(start..start + 2)
+        .is_some_and(|pair| pair == ["nextest", "run"]);
+    let end = if nextest {
+        start + 2
+    } else if command.get(start)? == "test" {
+        start + 1
+    } else {
+        return None;
+    };
+    let mut filtered = false;
+    let mut build = command[..end].to_vec();
+    let mut args = &command[end..];
+    while let Some(argument) = args.first() {
+        if !argument.starts_with('-') {
+            // Cargo rejects a second TESTNAME. A cache hit must not bypass that check.
+            if filtered && !nextest {
+                return None;
+            }
+            filtered = true;
+            args = &args[1..];
+            continue;
+        }
+        let takes_value = if nextest {
+            nextest_run_only_option(argument)
+                .or_else(|| nextest_shared_option(argument).map(|(_, separate)| separate))?
+        } else {
+            // A short option combined with -vv might consume the next word.
+            if argument.starts_with("-vv") && !argument[1..].bytes().all(|b| b == b'v') {
+                return None;
+            }
+            cargo_option_takes_value(argument)?
+        };
+        let (words, tail) = args.split_at_checked(1 + usize::from(takes_value))?;
+        let name = argument.split('=').next().unwrap();
+        if !matches!(name, "--partition" | "--filterset" | "--filter-expr")
+            && !name.starts_with("-E")
+        {
+            build.extend_from_slice(words);
+        }
+        args = tail;
+    }
+    Some(build.join("\0"))
+}
+
 /// Reprojects a pinned `nextest run` invocation into the stable machine-readable
 /// `nextest list` contract. Selection/build/configuration arguments are kept
 /// byte-for-byte. Runner and presentation arguments are removed because they

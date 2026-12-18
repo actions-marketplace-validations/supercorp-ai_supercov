@@ -3249,8 +3249,7 @@ fn rust_reused_build_counts_the_code_of_the_selected_tests() {
     // A module Cargo never compiles stays outside the denominator even on reuse.
     project.write("src/unused.rs", "pub fn unused() -> u32 { 99 }\n");
     project.git(&["init", "-q"]);
-    let measure = |test| project.supercov(&["--", "cargo", "test", "--tests", "--", test]);
-    let first = measure("unit");
+    let first = project.supercov(&["--", "cargo", "test", "--tests", "--", "unit"]);
     first.succeeds();
     let excluded = "behind a #[cfg] no build compiled";
     assert!(first.stderr().contains(excluded), "{}", first.stderr());
@@ -3260,7 +3259,7 @@ fn rust_reused_build_counts_the_code_of_the_selected_tests() {
     let unit_lines = lines();
     assert!(unit_lines["total"].as_u64().unwrap() > 0);
     let reuse = |name| {
-        let run = measure(name);
+        let run = project.supercov(&["--", "cargo", "test", name, "--tests"]);
         run.succeeds();
         let log = run.stderr();
         assert!(
@@ -3280,6 +3279,13 @@ fn rust_reused_build_counts_the_code_of_the_selected_tests() {
     // Switching back must also omit the integration-only item again.
     assert!(reuse("unit").contains(excluded));
     assert_eq!(lines(), unit_lines);
+    let invalid = project.supercov(&["--", "cargo", "test", "--tests", "unit", "external"]);
+    assert_ne!(invalid.code(), 0);
+    assert!(
+        !invalid
+            .stderr()
+            .contains("reusing authenticated instrumented workspace")
+    );
 }
 
 /// A match arm behind a `#[cfg]` no build compiled stays in the match's
@@ -23539,6 +23545,53 @@ fn skipped() { panic!("filtered out") }
         ran.stderr()
     );
     assert_eq!(log.read("count"), "build\n");
+}
+
+#[test]
+fn nextest_partitions_reuse_the_build_and_record_their_own_tests() {
+    if !nextest_installed() {
+        return;
+    }
+    let project = Project::empty("nextest-partitions");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname='parts'\nversion='0.1.0'\nedition='2021'\n[features]\nextra=[]\n",
+    );
+    project.write("src/lib.rs", "pub fn first() -> u32 { 1 }\npub fn second() -> u32 { 2 }\n#[test] fn alpha() { assert_eq!(first(),1); }\n#[test] fn beta() { assert_eq!(second(),2); }\n");
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let measure = |args: &[&str], reused: bool, first: bool| {
+        let ran =
+            project.supercov(&[&["--", "cargo", "nextest", "run", "--lib"][..], args].concat());
+        ran.succeeds();
+        let log = ran.stderr();
+        assert_eq!(
+            log.contains("reusing authenticated instrumented workspace"),
+            reused,
+            "{log}"
+        );
+        let (line, test, absent) = if first {
+            ("src/lib.rs:1", "alpha", "src/lib.rs:2")
+        } else {
+            ("src/lib.rs:2", "beta", "src/lib.rs:1")
+        };
+        let report = project
+            .supercov(&["runs", "latest", "line", line])
+            .succeeds();
+        assert!(
+            report.contains("COVERED") && !report.contains("NOT COVERED") && report.contains(test),
+            "{report}"
+        );
+        let missed = project
+            .supercov(&["runs", "latest", "line", absent])
+            .succeeds();
+        assert!(missed.contains("NOT COVERED"), "{missed}");
+    };
+    measure(&["--partition", "count:1/2"], false, true);
+    measure(&["--partition=count:2/2"], true, false);
+    measure(&["-E", "test(=alpha)"], true, true);
+    measure(&["beta"], true, false);
+    measure(&["--features", "extra", "-Etest(=beta)"], false, false);
 }
 
 /// A nextest run refuses an option it cannot tell the selected tests from,
