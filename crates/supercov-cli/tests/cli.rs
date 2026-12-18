@@ -6563,6 +6563,57 @@ fn a_selector_that_matches_nothing_or_several_says_so() {
 }
 
 #[test]
+fn javascript_filters_reuse_only_the_prepared_sources() {
+    let project = Project::cart("frontend-selection");
+    let measure = |pattern: &str, reused: bool, extra: &[(&str, &str)]| {
+        let mut env = vec![("SUPERCOV_PHASE_TIMING", "1")];
+        env.extend_from_slice(extra);
+        let output = project
+            .supercov_with(
+                &[
+                    "--",
+                    "node",
+                    "--test",
+                    &format!("--test-name-pattern={pattern}"),
+                ],
+                &env,
+            )
+            .exits(0);
+        let setup = output
+            .lines()
+            .find(|line| line.contains("[supercov] setup detail"))
+            .unwrap();
+        assert_eq!(setup.contains("| files=0 "), reused, "{setup}");
+        project
+            .supercov(&["runs", "latest", "line", "src/cart.js:7"])
+            .succeeds()
+    };
+    let missed = measure("adds prices", false, &[]);
+    assert!(missed.contains("NOT COVERED"), "{missed}");
+    let hit = measure("applies a coupon", true, &[]);
+    contains_all(&hit, &["COVERED", "total applies a coupon"]);
+    let missed = measure("adds prices", true, &[]);
+    assert!(missed.contains("NOT COVERED"), "{missed}");
+
+    project.write("Dockerfile", "FROM scratch\n");
+    measure("adds prices", false, &[]);
+    measure("applies a coupon", true, &[]);
+
+    // Even an identical command needs a fresh copy if the adapter changes.
+    measure(
+        "adds prices",
+        false,
+        &[("SUPERCOV_PLAYWRIGHT_TEST_EXPORT", "scenario")],
+    );
+    project.write("src/cart.js", &format!("{}\n", project.read("src/cart.js")));
+    measure(
+        "adds prices",
+        false,
+        &[("SUPERCOV_PLAYWRIGHT_TEST_EXPORT", "scenario")],
+    );
+}
+
+#[test]
 fn phase_timing_says_where_setup_went_when_asked() {
     let project = Project::cart("phase-timing");
     let timed = project
@@ -19834,21 +19885,33 @@ fn a_crate_builds_with_the_rustflags_its_cargo_configuration_sets() {
     // An empty `RUSTFLAGS` is the user's choice, and Cargo honours it.
     assert!(output.contains("1 failed"), "{output}");
     // Run as `supercov_with` runs it, but with no `RUSTFLAGS` of the test's.
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_supercov"))
-        .args(["--", "cargo", "test", "--lib"])
-        .current_dir(&project.root)
-        .env_remove("RUSTFLAGS")
-        .env_remove("SUPERCOV_SOURCE_ROOTS")
-        .env_remove("SUPERCOV_TEST_KIND")
-        .output()
-        .unwrap();
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(output.status.success(), "{text}");
-    assert!(text.contains("1 passed"), "{text}");
+    let configured = |args: &[&str]| {
+        let output = project
+            .supercov_command(args)
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{text}");
+        let file = format!(".supercov/runs/{}/test-executions.json", project.latest());
+        let executions: serde_json::Value = serde_json::from_str(&project.read(&file)).unwrap();
+        let tests = executions["tests"].as_array().unwrap();
+        assert_eq!(tests.len(), 1, "{executions}");
+        assert_eq!(
+            tests[0]["test"]["name"],
+            "src/lib.rs::tests::sees_its_configured_flag"
+        );
+        assert_eq!(tests[0]["passed"], true, "{executions}");
+    };
+    configured(&["--", "cargo", "test", "--lib"]);
+    if nextest_installed() {
+        configured(&["--", "cargo", "nextest", "run", "--lib"]);
+    }
 }
 
 /// A Ruby new enough for Supercov's Ruby frontend (3.3 or newer).
@@ -20806,14 +20869,14 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
                 // read, an attempt's evidence listed.
                 "fs.create_dir_all#rust-owned-nextest.attempts => rust-owned-nextest.attempts",
                 "fs.canonicalize#12",
-                "fs.canonicalize#5@3",
+                "fs.canonicalize#5@2",
                 "fs.read_dir#8",
                 "fs.read#7",
                 "fs.read_dir#9",
-                // nextest's version, rustc through Cargo's configuration,
+                // nextest's version, rustc after initial source discovery,
                 // the test list, Cargo's metadata, the run.
                 "spawn#rust-owned-nextest.run-nextest.launch-output-1 => rust-owned-nextest.run-nextest.launch-output-1",
-                "spawn#rust-cargo-configuration.compiler-host@3 => rust-cargo-configuration.compiler-host",
+                "spawn#rust-cargo-configuration.compiler-host@2 => rust-cargo-configuration.compiler-host",
                 "spawn#rust-owned-nextest.run-nextest.launch-output-2 => rust-owned-nextest.run-nextest.launch-output-2",
                 "spawn#rust-owned-nextest.run-nextest.launch-output-3 => rust-owned-nextest.run-nextest.launch-output-3",
                 "spawn#child-signal-guard.status => child-signal-guard.status",
@@ -31788,7 +31851,7 @@ fn a_serial_describe_runs_its_tests_together_with_one_mutant() {
     project.write(
         "playwright.config.js",
         &format!(
-            "export default {{\n  testDir: \"tests\",\n  workers: 2,\n  fullyParallel: true,\n  reporter: \"line\",\n  use: {{ baseURL: \"http://127.0.0.1:{port}\" }},\n  webServer: {{ command: \"node support/server.js\", url: \"http://127.0.0.1:{port}/ready\", reuseExistingServer: false, timeout: 20000, env: {{ PORT: \"{port}\" }} }},\n}};\n"
+            "export default {{\n  testDir: \"tests\",\n  workers: 2,\n  fullyParallel: true,\n  reporter: \"line\",\n  expect: {{ timeout: 2000 }},\n  use: {{ baseURL: \"http://127.0.0.1:{port}\" }},\n  webServer: {{ command: \"node support/server.js\", url: \"http://127.0.0.1:{port}/ready\", reuseExistingServer: false, timeout: 20000, env: {{ PORT: \"{port}\" }} }},\n}};\n"
         ),
     );
     project.write(
