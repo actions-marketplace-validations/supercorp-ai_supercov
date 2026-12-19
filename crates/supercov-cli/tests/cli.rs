@@ -1743,6 +1743,53 @@ fn a_test_whose_file_was_removed_is_affected() {
     );
 }
 
+/// A Go test file that gained a test, and a source that gained a function,
+/// reach no test of the run: code written before cannot have run them. A
+/// function that runs without being called, `init`, still reaches every test
+/// in its file.
+#[test]
+fn a_go_file_that_only_gained_functions_affects_no_test() {
+    let Some(go) = go() else {
+        return;
+    };
+    let project = Project::empty("go-gained");
+    go_project(&project);
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    project.supercov(&["--", go, "test", "./..."]).succeeds();
+    let append = |file: &str, text: &str| {
+        let path = project.root.join(file);
+        let was = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{was}{text}")).unwrap();
+    };
+    append(
+        "w_test.go",
+        "\nfunc TestTriple(t *testing.T) {\n\tif triple(1) != 3 {\n\t\tt.Fatal(\"triple\")\n\t}\n}\n",
+    );
+    append("w.go", "\nfunc triple(n int) int {\n\treturn n * 3\n}\n");
+    let affected = |project: &Project| {
+        project
+            .supercov(&["runs", "latest", "tests", "affected", "--json"])
+            .json()["data"]["affected"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(affected(&project), Vec::<serde_json::Value>::new());
+    append("w_test.go", "\nfunc init() {\n\t_ = triple(0)\n}\n");
+    let now = affected(&project);
+    assert_eq!(now.len(), 1, "{now:?}");
+    assert_eq!(now[0]["name"], "TestDouble");
+    assert!(
+        now[0]["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason.as_str().unwrap().starts_with("test file changed")),
+        "{now:?}"
+    );
+}
+
 /// `tests affected` reads only the tests a filter picks, as every query does:
 /// a merged run's names for one runner, or only some of the affected tests.
 #[test]
@@ -37517,8 +37564,8 @@ fn ruby_children_without_rubygems_keep_their_error_output_clean() {
 }
 
 /// A suite whose coverage tool stops Ruby's Coverage as its tests end
-/// (SimpleCov takes `Coverage.result` at exit) is still measured: Supercov
-/// read Coverage once more after it, which raised, and the run was lost.
+/// (SimpleCov takes `Coverage.result` at exit) is still measured: it stops
+/// only its own view of Coverage, and Supercov reads on.
 #[cfg(unix)]
 #[test]
 fn a_ruby_suite_whose_coverage_tool_stops_coverage_is_still_measured() {
@@ -37527,11 +37574,12 @@ fn a_ruby_suite_whose_coverage_tool_stops_coverage_is_still_measured() {
     };
     let project = Project::empty("ruby-coverage-stopped");
     ruby_project(&project);
-    // Registered before Minitest's, so it runs after the tests, as
+    // Started as SimpleCov starts it, and taken from an `at_exit`
+    // registered before Minitest's, so it runs after the tests, as
     // SimpleCov's does.
     project.write(
         "test/w_test.rb",
-        "require 'coverage'\nat_exit { Coverage.result }\nrequire 'minitest/autorun'\nrequire 'w'\n\nclass WTest < Minitest::Test\n  def test_doubles\n    assert_equal 4, W.double(2)\n  end\nend\n",
+        "require 'coverage'\nCoverage.start\nat_exit { Coverage.result }\nrequire 'minitest/autorun'\nrequire 'w'\n\nclass WTest < Minitest::Test\n  def test_doubles\n    assert_equal 4, W.double(2)\n  end\nend\n",
     );
     project.git(&["init", "-q"]);
     project.commit("fixture");
@@ -37542,6 +37590,38 @@ fn a_ruby_suite_whose_coverage_tool_stops_coverage_is_still_measured() {
         !output.contains("coverage measurement is not enabled"),
         "{output}"
     );
+    let file = project
+        .supercov(&["runs", "latest", "file", "lib/w.rb"])
+        .succeeds();
+    assert!(file.contains("Lines not executed              0"), "{file}");
+}
+
+/// A process a test starts that uses Ruby's Coverage itself finds it as
+/// without Supercov -- not running until it starts it, then with the modes
+/// it asked for -- and Supercov still measures what the process ran.
+#[cfg(unix)]
+#[test]
+fn a_ruby_child_process_that_uses_coverage_gets_its_own_and_is_measured() {
+    let Some(ruby) = ruby() else {
+        return;
+    };
+    let project = Project::empty("ruby-child-coverage");
+    ruby_project(&project);
+    let child = "require 'coverage'; print Coverage.running?; Coverage.start(methods: true) unless Coverage.running?; require 'w'; W.double(2); \
+                 data = Coverage.result.find { |path, _| path.end_with?('lib/w.rb') }&.last; \
+                 print ' ', data ? data.keys.join('+') + ' ' + data[:methods].select { |_, n| n.positive? }.map { |key, _| key[1] }.join(',') : 'none'";
+    project.write(
+        "test/w_test.rb",
+        &format!(
+            "require 'minitest/autorun'\nrequire 'rbconfig'\n\nclass WTest < Minitest::Test\n  def test_child_records_its_methods\n    assert_equal 'false methods double', IO.popen([RbConfig.ruby, '-Ilib', '-e', {child:?}], &:read)\n  end\nend\n"
+        ),
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    project
+        .supercov(&["--", ruby.as_str(), "-Ilib", "test/w_test.rb"])
+        .succeeds();
+    // Only the child ran `W.double`.
     let file = project
         .supercov(&["runs", "latest", "file", "lib/w.rb"])
         .succeeds();
