@@ -12,7 +12,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    thread,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -419,11 +418,11 @@ pub fn gateway_with(model: &'static str, answerer: Answerer, faults: Faults) -> 
     );
     let seen: Seen = Arc::default();
     let record = Arc::clone(&seen);
-    thread::spawn(move || {
+    supercov_engine::threads::background(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let record = Arc::clone(&record);
-            thread::spawn(move || {
+            supercov_engine::threads::background(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
@@ -710,7 +709,7 @@ impl OnTerminal {
                 true
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(std::time::Duration::from_millis(10));
                 true
             }
             // Every process that held the other end has gone.
@@ -783,7 +782,7 @@ impl OnTerminal {
                     }
                     // The last of what was written, then the end of the terminal.
                     let before = self.seen.len();
-                    thread::sleep(std::time::Duration::from_millis(30));
+                    std::thread::sleep(std::time::Duration::from_millis(30));
                     if !self.read_some() || self.seen.len() == before {
                         break;
                     }
