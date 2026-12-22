@@ -24,7 +24,7 @@ use crate::coverage_analysis::McdcVector;
 use crate::coverage_report::{
     CoverageManifest, CoverageModelDeclaration, CoveragePhase, CoverageReportRequest,
     DecisionSnapshot, ExecutionScope, ExitCodeInput, PersistedCoverageModel, RawTestResult,
-    RuntimeEvent, RuntimeSnapshot, TestProvenance,
+    RuntimeSnapshot, TestProvenance,
 };
 
 /// The one phase an owned frontend can speak for is the test body itself, but
@@ -232,6 +232,55 @@ pub fn unpack_vector(key: u64, width: u8) -> McdcVector {
         outcome: (key >> PACKED_OUTCOME_SHIFT) & 1 == 1,
     }
 }
+
+/// Gives each decision end reached (`GoProbeTarget::End`) as what it says: the
+/// decision's vector, and the branch arm it took.
+pub fn read_ends(evidence: &mut OwnedEvidence, probes: &BTreeMap<u64, GoProbe>) {
+    let ends = probes
+        .iter()
+        .filter_map(|(id, probe)| match probe.target {
+            GoProbeTarget::End {
+                decision,
+                vector,
+                alternative,
+            } => Some((
+                *id as u32,
+                (
+                    PackedVector {
+                        decision,
+                        key: vector,
+                    },
+                    alternative,
+                ),
+            )),
+            _ => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+    for test in &mut evidence.tests {
+        let reached = test
+            .probes
+            .keys()
+            .filter_map(|probe| ends.get(probe).map(|end| (*probe, *end)))
+            .collect::<Vec<_>>();
+        for (probe, (vector, alternative)) in reached {
+            test.probes.remove(&probe);
+            test.probes.insert(alternative, ARM_TAKEN);
+            test.vectors.push(vector);
+        }
+    }
+    for probe in 0..evidence.global.len() {
+        if evidence.global[probe] != 0
+            && let Some((_, alternative)) = ends.get(&(probe as u32))
+        {
+            evidence.global[probe] = 0;
+            // The arm's probe was numbered before its decision's ends.
+            evidence.global[*alternative as usize] = ARM_TAKEN;
+        }
+    }
+}
+
+/// What a branch arm's probe holds once it ran.
+const ARM_TAKEN: u32 = 2;
 
 /// How a test's name and package became the identity the report uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -473,7 +522,9 @@ fn obligations(probes: &BTreeMap<u64, GoProbe>) -> BTreeMap<u32, String> {
             let obligation = match &probe.target {
                 GoProbeTarget::Statement { id } | GoProbeTarget::Function { id } => id.clone(),
                 GoProbeTarget::Alternative { alternative, .. } => alternative.clone(),
-                GoProbeTarget::Comparison { .. } | GoProbeTarget::Operation { .. } => {
+                GoProbeTarget::Comparison { .. }
+                | GoProbeTarget::Operation { .. }
+                | GoProbeTarget::End { .. } => {
                     return None;
                 }
             };
@@ -523,31 +574,20 @@ fn relations(bits: u32) -> Vec<String> {
 }
 
 fn snapshot(
-    environment: &str,
     evidence: &OwnedTestEvidence,
     manifest: &CoverageManifest,
     by_probe: &BTreeMap<u32, String>,
     sites: &BTreeMap<u32, (String, bool)>,
     phase: &str,
 ) -> RuntimeSnapshot {
-    let mut events = Vec::new();
-    let mut clock = 0_i64;
+    // The whole snapshot is one phase's, so it names the phase instead of
+    // writing an event per hit and per vector: the analysis reads it exactly
+    // as those events, and they were most of an owned run's evidence.
     let hits = evidence
         .probes
         .keys()
         .filter_map(|probe| by_probe.get(probe).cloned())
         .collect::<BTreeSet<_>>();
-    for id in &hits {
-        events.push(RuntimeEvent {
-            event_type: "hit".into(),
-            id: id.clone(),
-            vector: None,
-            timestamp_ms: clock,
-            phase_id: Some(phase.to_owned()),
-            environment: environment.into(),
-        });
-        clock += 1;
-    }
     let mut by_decision: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
     for vector in &evidence.vectors {
         by_decision
@@ -561,27 +601,9 @@ fn snapshot(
             continue;
         };
         let width = meta.conditions.len() as u8;
-        let observed = keys
-            .iter()
-            .map(|key| unpack_vector(*key, width))
-            .collect::<Vec<_>>();
-        events.extend(
-            observed
-                .iter()
-                .zip(clock..)
-                .map(|(vector, timestamp_ms)| RuntimeEvent {
-                    event_type: "decision".into(),
-                    id: meta.id.clone(),
-                    vector: Some(vector.clone()),
-                    timestamp_ms,
-                    phase_id: Some(phase.to_owned()),
-                    environment: environment.into(),
-                }),
-        );
-        clock += observed.len() as i64;
         decisions.push(DecisionSnapshot {
             id: meta.id.clone(),
-            vectors: observed,
+            vectors: keys.iter().map(|key| unpack_vector(*key, width)).collect(),
         });
     }
     let comparisons = evidence
@@ -602,10 +624,10 @@ fn snapshot(
     RuntimeSnapshot {
         decisions,
         hits: hits.into_iter().collect(),
-        events,
+        events: Vec::new(),
         logicals: Vec::new(),
         comparisons,
-        ..Default::default()
+        phase_id: Some(phase.to_owned()),
     }
 }
 
@@ -642,6 +664,7 @@ impl OwnedFrontendRun {
             },
         ];
         entries.extend(crate::evidence_archive::test_result_entries(
+            &self.request.manifest,
             &self.request.raw_results,
         ));
         entries
@@ -659,7 +682,6 @@ pub struct OwnedRunInputs<'a> {
     pub declaration: FrontendRunDeclaration,
     /// The label runtime events carry, so a reader can tell which frontend
     /// produced them.
-    pub environment: &'a str,
     pub manifest: &'a CoverageManifest,
     pub probes: &'a BTreeMap<u64, GoProbe>,
     pub evidence: &'a OwnedEvidence,
@@ -685,7 +707,6 @@ pub struct OwnedRunInputs<'a> {
 pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
     let OwnedRunInputs {
         declaration,
-        environment,
         manifest,
         probes,
         evidence,
@@ -718,105 +739,95 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
         .map(|test| ((test.package.clone(), test.name.clone()), test))
         .collect::<BTreeMap<_, _>>();
     let empty = OwnedTestEvidence::default();
-    let mut raw_results = outcomes
-        .iter()
-        .map(|outcome| {
-            // By its package where the evidence names one: a test of the
-            // same name in another package is another test.
-            let test = recorded
-                .get(&(outcome.package.clone(), outcome.name.clone()))
-                .or_else(|| recorded.get(&(String::new(), outcome.name.clone())))
-                .copied()
-                .unwrap_or(&empty);
-            // A test nothing could be credited to takes no hits at all, and
-            // says so. Handing it the record's probes would be worse than
-            // wrong: the runtime gives an unattributed record none, so the
-            // result would read as a test that reached nothing.
-            let test = if outcome.attributed { test } else { &empty };
-            let test_id = format!("{}::{}", outcome.package, outcome.name);
-            let phase = test_phase(&test_id);
-            let role = if outcome.setup { "setup" } else { "test" };
-            let provenance = TestProvenance {
-                // What the record says, when the frontend declares it. A JVM
-                // project can run JUnit and TestNG in one JVM, and a result
-                // naming the wrong one would claim it was attributed by a
-                // lifecycle that never saw it.
-                runner: if declared.contains(outcome.runner.as_str()) {
-                    outcome.runner.clone()
-                } else {
-                    default_runner.clone()
-                },
-                kind: crate::test_kind::from_tags(&test.tags)
-                    .unwrap_or("unit")
-                    .into(),
-                project: Some(outcome.package.clone()),
-                source: source.clone(),
-                tags: test.tags.clone(),
-            };
-            RawTestResult {
-                duration_ms: None,
-                span: None,
-                scope: Some(ExecutionScope {
-                    version: 1,
-                    run_id: run_id.to_owned(),
-                    // The unit that ran as its own process: a Go test binary
-                    // is built per package, and a JVM suite is one JVM. A
-                    // worker identity the reader can trust is what lets it
-                    // accept exact attribution at all.
-                    worker_id: outcome.package.clone(),
-                    test_id: test_id.clone(),
-                    test_key: stable_id("owned-test", &[&outcome.package, &outcome.name]),
-                    retry: 0,
-                    attempt_id: stable_id(
-                        "owned-attempt",
-                        &[run_id, &outcome.package, &outcome.name, "0"],
-                    ),
-                }),
-                test_id: Some(test_id),
-                test: outcome.name.clone(),
-                test_file: outcome.file.clone(),
-                title: None,
-                retry: Some(0),
-                status: Some(outcome.status.clone()),
-                expected_status: None,
-                flaky: false,
-                provenance: provenance.clone(),
-                role: role.into(),
-                attribution: if outcome.attributed {
-                    crate::coverage_report::ATTRIBUTION_EXACT
-                } else {
-                    crate::coverage_report::ATTRIBUTION_RUN_WIDE
-                }
+    let mut raw_results = crate::threads::parallel_map(outcomes, |outcome| {
+        // By its package where the evidence names one: a test of the
+        // same name in another package is another test.
+        let test = recorded
+            .get(&(outcome.package.clone(), outcome.name.clone()))
+            .or_else(|| recorded.get(&(String::new(), outcome.name.clone())))
+            .copied()
+            .unwrap_or(&empty);
+        // A test nothing could be credited to takes no hits at all, and
+        // says so. Handing it the record's probes would be worse than
+        // wrong: the runtime gives an unattributed record none, so the
+        // result would read as a test that reached nothing.
+        let test = if outcome.attributed { test } else { &empty };
+        let test_id = format!("{}::{}", outcome.package, outcome.name);
+        let phase = test_phase(&test_id);
+        let role = if outcome.setup { "setup" } else { "test" };
+        let provenance = TestProvenance {
+            // What the record says, when the frontend declares it. A JVM
+            // project can run JUnit and TestNG in one JVM, and a result
+            // naming the wrong one would claim it was attributed by a
+            // lifecycle that never saw it.
+            runner: if declared.contains(outcome.runner.as_str()) {
+                outcome.runner.clone()
+            } else {
+                default_runner.clone()
+            },
+            kind: crate::test_kind::from_tags(&test.tags)
+                .unwrap_or("unit")
                 .into(),
-                // Every event a probe produces belongs to the test body: the
-                // runtime binds coverage at the test boundary and knows
-                // nothing of setup or teardown. One declared phase says
-                // exactly that, and leaves the events with somewhere real to
-                // point rather than at a phase nobody declared.
-                phases: vec![CoveragePhase {
-                    id: phase.clone(),
-                    kind: role.into(),
-                    operation: format!("{} {}", provenance.runner, outcome.name),
-                    source: outcome.file.clone(),
-                    caused_by_phase_id: None,
-                    started_at_ms: 0,
-                    ended_at_ms: None,
-                    status: Some(outcome.status.clone()),
-                    error: None,
-                }],
-                runtime: vec![snapshot(
-                    environment,
-                    test,
-                    manifest,
-                    &by_probe,
-                    &sites,
-                    &phase,
-                )],
-                browser: Vec::new(),
-                server: Vec::new(),
+            project: Some(outcome.package.clone()),
+            source: source.clone(),
+            tags: test.tags.clone(),
+        };
+        RawTestResult {
+            duration_ms: None,
+            span: None,
+            scope: Some(ExecutionScope {
+                version: 1,
+                run_id: run_id.to_owned(),
+                // The unit that ran as its own process: a Go test binary
+                // is built per package, and a JVM suite is one JVM. A
+                // worker identity the reader can trust is what lets it
+                // accept exact attribution at all.
+                worker_id: outcome.package.clone(),
+                test_id: test_id.clone(),
+                test_key: stable_id("owned-test", &[&outcome.package, &outcome.name]),
+                retry: 0,
+                attempt_id: stable_id(
+                    "owned-attempt",
+                    &[run_id, &outcome.package, &outcome.name, "0"],
+                ),
+            }),
+            test_id: Some(test_id),
+            test: outcome.name.clone(),
+            test_file: outcome.file.clone(),
+            title: None,
+            retry: Some(0),
+            status: Some(outcome.status.clone()),
+            expected_status: None,
+            flaky: false,
+            provenance: provenance.clone(),
+            role: role.into(),
+            attribution: if outcome.attributed {
+                crate::coverage_report::ATTRIBUTION_EXACT
+            } else {
+                crate::coverage_report::ATTRIBUTION_RUN_WIDE
             }
-        })
-        .collect::<Vec<_>>();
+            .into(),
+            // Every event a probe produces belongs to the test body: the
+            // runtime binds coverage at the test boundary and knows
+            // nothing of setup or teardown. One declared phase says
+            // exactly that, and leaves the events with somewhere real to
+            // point rather than at a phase nobody declared.
+            phases: vec![CoveragePhase {
+                id: phase.clone(),
+                kind: role.into(),
+                operation: format!("{} {}", provenance.runner, outcome.name),
+                source: outcome.file.clone(),
+                caused_by_phase_id: None,
+                started_at_ms: 0,
+                ended_at_ms: None,
+                status: Some(outcome.status.clone()),
+                error: None,
+            }],
+            runtime: vec![snapshot(test, manifest, &by_probe, &sites, &phase)],
+            browser: Vec::new(),
+            server: Vec::new(),
+        }
+    });
     // Everything the run reached that no test claimed.
     //
     // A Go test that calls t.Parallel() is deliberately left unattributed:
@@ -916,14 +927,7 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
                 status: Some(status.into()),
                 error: None,
             }],
-            runtime: vec![snapshot(
-                environment,
-                &background,
-                manifest,
-                &by_probe,
-                &sites,
-                &phase,
-            )],
+            runtime: vec![snapshot(&background, manifest, &by_probe, &sites, &phase)],
             browser: Vec::new(),
             server: Vec::new(),
         });
@@ -980,6 +984,53 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_end_reached_is_its_vector_and_the_arm_it_took() {
+        let probe = |id, target| (id, GoProbe { id, target, at: 0 });
+        let arm = |name: &str| GoProbeTarget::Alternative {
+            branch: "b".into(),
+            alternative: name.into(),
+        };
+        let end = |vector, alternative| GoProbeTarget::End {
+            decision: 0,
+            vector,
+            alternative,
+        };
+        let probes = BTreeMap::from([
+            probe(1, arm("b.true")),
+            probe(2, arm("b.false")),
+            probe(3, end(0b01, 2)),
+            probe(4, end(0b11, 1)),
+        ]);
+        let mut evidence = OwnedEvidence {
+            // Both ends reached in the run, one of them by the test.
+            global: vec![0, 0, 0, 2, 2],
+            tests: vec![OwnedTestEvidence {
+                probes: BTreeMap::from([(3, 2)]),
+                ..Default::default()
+            }],
+            widths: vec![2],
+            decision_vectors: vec![Vec::new()],
+        };
+        read_ends(&mut evidence, &probes);
+        assert_eq!(evidence.global, [0, 2, 2, 0, 0]);
+        assert_eq!(evidence.tests[0].probes, BTreeMap::from([(2, 2)]));
+        assert_eq!(
+            evidence.tests[0].vectors,
+            [PackedVector {
+                decision: 0,
+                key: 0b01
+            }]
+        );
+        // What no test ran is read the same.
+        let mut background = OwnedEvidence {
+            global: vec![0, 0, 0, 2, 0],
+            ..Default::default()
+        };
+        read_ends(&mut background, &probes);
+        assert_eq!(background.global, [0, 0, 2, 0, 0]);
+    }
+
     #[test]
     fn each_owned_evidence_error_says_what_failed() {
         assert_eq!(
@@ -1139,7 +1190,6 @@ mod tests {
         )]);
         let run = build_frontend_run(OwnedRunInputs {
             declaration: go_declaration(),
-            environment: "go",
             manifest: &manifest,
             probes: &probes,
             evidence: &evidence,
@@ -1158,7 +1208,6 @@ mod tests {
         );
         let failed = build_frontend_run(OwnedRunInputs {
             declaration: go_declaration(),
-            environment: "go",
             manifest: &manifest,
             probes: &probes,
             evidence: &evidence,
@@ -1336,7 +1385,6 @@ mod tests {
         };
         let run = build_frontend_run(OwnedRunInputs {
             declaration: go_declaration(),
-            environment: "go",
             manifest: &manifest,
             probes: &probes,
             evidence: &evidence,
@@ -1413,7 +1461,6 @@ mod tests {
         };
         let run = build_frontend_run(OwnedRunInputs {
             declaration: go_declaration(),
-            environment: "go",
             manifest: &manifest,
             probes: &BTreeMap::new(),
             evidence: &OwnedEvidence::default(),
@@ -1475,7 +1522,6 @@ mod tests {
         };
         let run = build_frontend_run(OwnedRunInputs {
             declaration: go_declaration(),
-            environment: "go",
             manifest: &manifest,
             probes: &probes,
             evidence: &evidence,
@@ -1556,7 +1602,6 @@ mod tests {
         };
         let run = build_frontend_run(OwnedRunInputs {
             declaration: go_declaration(),
-            environment: "go",
             manifest: &manifest,
             probes: &probes,
             evidence: &evidence,

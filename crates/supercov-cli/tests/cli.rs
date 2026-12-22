@@ -23269,7 +23269,7 @@ fn a_browser_suite_whose_ruby_server_cannot_read_its_project_says_so() {
         (
             "fs.write#ruby-run.prepare.write-file@1",
             "ruby-run.prepare.write-file",
-            "plan.rb",
+            "plan.marshal",
         ),
     ] {
         let project = Project::cart("browser-ruby");
@@ -24846,6 +24846,17 @@ fn java_mutants_are_listed_weighed_and_run_in_the_build_s_test_jvm() {
         help.stdout()
             .contains("Usage: supercov runs <run-id> mutants pit")
     );
+
+    // A coverage run after a strong pass starts from its build output, where
+    // the pass's filter was still named and its class gone: no test ran.
+    let measured = project.supercov(&["--", "mvn", "-q", "test"]);
+    assert_eq!(
+        measured.code(),
+        0,
+        "{}{}",
+        measured.stdout(),
+        measured.stderr()
+    );
 }
 
 /// `mutants pit` against runs it cannot join: a run that listed no
@@ -25716,6 +25727,44 @@ fn a_ruby_test_whose_process_ends_during_it_is_failed_and_credited() {
         .supercov(&["runs", "latest", "test", "test_b_dies"])
         .succeeds();
     contains_all(&dies, &["outcome failed", "1 decision"]);
+    let summary = project.supercov(&["runs", "latest"]).succeeds();
+    contains_all(&summary, &["Passed      1", "Failed      1"]);
+}
+
+/// Where the evidence file cannot be mapped (a filesystem without shared
+/// mappings), the runtime writes its frames with positioned writes: the run
+/// reads the same, a test whose process ends during it included.
+#[cfg(unix)]
+#[test]
+fn a_ruby_run_whose_evidence_file_cannot_be_mapped_writes_it_directly() {
+    let Some(ruby) = ruby() else {
+        return;
+    };
+    let project = Project::empty("ruby-unmapped");
+    project.write(
+        "lib/w.rb",
+        "module W\n  def self.double(n) = n ? n * 2 : 0\nend\n",
+    );
+    project.write(
+        "no_map.rb",
+        "class IO::Buffer\n  def self.map(*)\n    File.write(File.join(__dir__, 'refused'), 'yes')\n    raise Errno::ENODEV\n  end\nend\n",
+    );
+    project.write(
+        "test/w_test.rb",
+        "require 'minitest/autorun'\nrequire 'w'\n\nclass WTest < Minitest::Test\n  i_suck_and_my_tests_are_order_dependent!\n\n  def test_a_passes\n    assert_equal 4, W.double(2)\n  end\n\n  def test_b_dies\n    W.double(nil)\n    exit!(3)\n  end\nend\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    project.supercov(&["--", &ruby, "-r./no_map", "-Ilib", "test/w_test.rb"]);
+    assert!(project.root.join("refused").exists());
+    let dies = project
+        .supercov(&["runs", "latest", "test", "test_b_dies"])
+        .succeeds();
+    contains_all(&dies, &["outcome failed", "1 decision"]);
+    let passes = project
+        .supercov(&["runs", "latest", "test", "test_a_passes"])
+        .succeeds();
+    contains_all(&passes, &["outcome passed", "1 decision"]);
     let summary = project.supercov(&["runs", "latest"]).succeeds();
     contains_all(&summary, &["Passed      1", "Failed      1"]);
 }

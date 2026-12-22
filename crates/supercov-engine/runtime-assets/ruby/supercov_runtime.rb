@@ -65,13 +65,14 @@ module Supercov
   # is [commit u8][3 zero][length u32][checksum u32][4 zero][payload][pad to 8].
   # The commit byte is written last so a killed process never leaves a
   # committed frame without its payload.
-  # JSON output and plan input without the json gem.
+  # JSON output without the json gem.
   module Encode
     module_function
 
-    # The plan file is a Ruby literal written by Supercov itself.
+    # The plan file is Marshal written by Supercov itself, holding only
+    # hashes, arrays, strings, numbers, booleans and nil.
     def load_plan(path)
-      plan = Kernel.eval(File.read(path, encoding: "UTF-8"), TOPLEVEL_BINDING.dup, path, 1) # rubocop:disable Security/Eval
+      plan = Marshal.load(File.binread(path)) # rubocop:disable Security/MarshalLoad
       raise "Supercov Ruby plan #{path} is not a Hash" unless plan.is_a?(Hash)
 
       plan
@@ -314,8 +315,9 @@ module Supercov
       @lock = Mutex.new
       @crc32 = Transport.crc32
       version = @crc32 ? TRANSPORT_VERSION : TRANSPORT_VERSION_FNV
+      @buffer = map
       header = [TRANSPORT_MAGIC, version, TRANSPORT_HEADER_SIZE, @capacity, 0, pid].pack("a8L<L<Q<Q<Q<")
-      @file.pwrite(header.ljust(TRANSPORT_HEADER_SIZE, "\0"), 0)
+      put(header.ljust(TRANSPORT_HEADER_SIZE, "\0"), 0)
     end
 
     # Probes fire from whichever thread runs the test, so frame allocation and
@@ -340,17 +342,61 @@ module Supercov
           return
         end
         frame = [0, 0, 0, 0, payload.bytesize, checksum(payload), 0].pack("CCCCL<L<L<")
-        @file.pwrite(frame + payload + ("\0" * (next_cursor - payload_end)), @cursor)
-        @file.pwrite("\x01".b, @cursor)
+        put(frame + payload + ("\0" * (next_cursor - payload_end)), @cursor)
+        commit(@cursor)
         @cursor = next_cursor
       end
     end
 
     def close
-      @lock.synchronize { @file.close unless @file.closed? }
+      @lock.synchronize do
+        unmap
+        @file.close unless @file.closed?
+      end
     end
 
     private
+
+    # Frames are stored through a shared mapping of the file: a store reaches
+    # the same page cache a `pwrite` does, and stays there whatever happens
+    # to the process, without a system call per write. The payload is still
+    # stored before its commit byte. Where the file cannot be mapped (a
+    # filesystem without shared mappings), positioned writes do the same.
+    def map
+      # Mapping warns that IO::Buffer is experimental; the warning would be
+      # the measured program's output, not its own.
+      experimental = ::Warning[:experimental]
+      ::Warning[:experimental] = false
+      begin
+        ::IO::Buffer.map(@file, @capacity, 0)
+      ensure
+        ::Warning[:experimental] = experimental
+      end
+    rescue StandardError
+      nil
+    end
+
+    def unmap
+      buffer = @buffer
+      @buffer = nil
+      buffer&.free
+    end
+
+    def put(bytes, offset)
+      if @buffer
+        @buffer.set_string(bytes, offset)
+      else
+        @file.pwrite(bytes, offset)
+      end
+    end
+
+    def commit(offset)
+      if @buffer
+        @buffer.set_value(:U8, offset, 1)
+      else
+        @file.pwrite("\x01".b, offset)
+      end
+    end
 
     # zlib's `crc32`, loaded from Ruby's own extension directory by path, so
     # no zlib gem is activated before Bundler picks the project's: where the
@@ -388,15 +434,19 @@ module Supercov
       capacity = [capacity * 2, TRANSPORT_MAX_CAPACITY].min while capacity < required && capacity < TRANSPORT_MAX_CAPACITY
       return false if capacity < required
 
+      # A file is not resized under its own mapping (Windows refuses it).
+      mapped = !@buffer.nil?
+      unmap
       @file.truncate(capacity)
       @capacity = capacity
-      @file.pwrite([capacity].pack("Q<"), 16)
+      @buffer = map if mapped
+      put([capacity].pack("Q<"), 16)
       true
     end
 
     def drop
       @dropped += 1
-      @file.pwrite([@dropped].pack("Q<"), 24)
+      put([@dropped].pack("Q<"), 24)
     end
   end
 
@@ -476,7 +526,6 @@ module Supercov
       # without a call here. Emptied whenever a context starts or ends.
       @value_skip = []
       @builtins = {}
-      @vector_counts = {}
       @open = {}
       @loop_state = {}
       @pending_loops = {}
@@ -1298,15 +1347,17 @@ module Supercov
     end
 
     def vector(context, decision_id, digits, outcome)
-      key = [context, decision_id, digits]
-      return if @seen_vectors[key]
+      # Nested by context and decision, so a sighting allocates no key and
+      # hashes the decision's id once.
+      decisions = @seen_vectors[context]
+      seen = decisions && decisions[decision_id]
+      return if seen && seen[digits]
 
       @seen_lock.synchronize do
-        return if @seen_vectors[key]
+        seen = ((@seen_vectors[context] ||= {})[decision_id] ||= {})
+        return if seen[digits]
 
-        @seen_vectors[key] = true
-        count_key = [context, decision_id]
-        @vector_counts[count_key] = (@vector_counts[count_key] || 0) + 1
+        seen[digits] = true
       end
       # Written at once, so a test whose process ends during it (`exit!`, a
       # signal) keeps its decisions. The record is the one the encoder writes,
@@ -1740,49 +1791,59 @@ module Supercov
       loop_target = target["loop"]
       if loop_target
         enters = loop_target["until"] ? !truthy : truthy
-        state_key = [current_context, loop_target["id"]]
-        expecting_first = !@loop_state.key?(state_key) || @loop_state[state_key]
+        context = current_context
+        states = (@loop_state[context] ||= {})
+        id = loop_target["id"]
+        expecting_first = !states.key?(id) || states[id]
         if enters
-          hit(current_context, loop_target["entered"]) if expecting_first
-          @loop_state[state_key] = false
+          hit(context, loop_target["entered"]) if expecting_first
+          states[id] = false
         else
-          hit(current_context, loop_target["zero"]) if expecting_first
-          @loop_state[state_key] = true
+          hit(context, loop_target["zero"]) if expecting_first
+          states[id] = true
         end
       end
       value
     end
 
     # for-loop head: the next body probe decides between zero and entered.
+    # Loop states and the loops a phase has pending are kept per context,
+    # then per loop: a probe allocates no key, and a phase's end takes its
+    # own pending loops without looking at every other phase's.
     def probe_for(key, collection)
+      context = current_context
       target = @probes[key]
-      state_key = [current_context, target["id"]]
-      hit(current_context, target["zero"]) if @loop_state[state_key] == :pending
-      @loop_state[state_key] = :pending
-      @settle_lock.synchronize { @pending_loops[state_key] = target["zero"] }
+      id = target["id"]
+      zero = target["zero"]
+      states = (@loop_state[context] ||= {})
+      hit(context, zero) if states[id] == :pending
+      states[id] = :pending
+      @settle_lock.synchronize { (@pending_loops[context] ||= {})[id] = zero }
       collection
     end
 
     def probe_for_body(key)
+      context = current_context
       target = @probes[key]
-      state_key = [current_context, target["id"]]
-      hit(current_context, target["entered"]) if @loop_state[state_key] == :pending
-      @loop_state[state_key] = :entered
-      @settle_lock.synchronize { @pending_loops.delete(state_key) } if @pending_loops.key?(state_key)
+      id = target["id"]
+      states = (@loop_state[context] ||= {})
+      hit(context, target["entered"]) if states[id] == :pending
+      states[id] = :entered
+      pending = @pending_loops[context]
+      @settle_lock.synchronize { @pending_loops[context]&.delete(id) } if pending&.key?(id)
       nil
     end
 
     # A loop reached for the last time in a phase and never entered ran zero
     # times; nothing reaches it again to say so, so the phase's end does.
     def settle_loops(context)
-      settled = @settle_lock.synchronize do
-        ending = @pending_loops.select { |(ctx, _), _| ctx == context }
-        ending.each_key { |state_key| @pending_loops.delete(state_key) }
-        ending
-      end
-      settled.each do |(ctx, id), zero|
-        hit(ctx, zero)
-        @loop_state[[ctx, id]] = :settled
+      settled = @settle_lock.synchronize { @pending_loops.delete(context) }
+      return unless settled
+
+      states = (@loop_state[context] ||= {})
+      settled.each do |id, zero|
+        hit(context, zero)
+        states[id] = :settled
       end
     end
 

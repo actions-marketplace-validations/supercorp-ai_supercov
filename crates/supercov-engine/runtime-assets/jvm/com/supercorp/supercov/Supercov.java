@@ -1,7 +1,5 @@
 package com.supercorp.supercov;
 
-import java.io.BufferedOutputStream;
-import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -50,8 +48,12 @@ public final class Supercov {
   /**
    * Per-probe bitmasks: bit 0 for false, bit 1 for true. A point or a branch
    * alternative only ever sets bit 1.
+   *
+   * <p>Final, so compiled code holds the array's address and length and a
+   * probe is one store: read anew at each probe, the array took a loop of
+   * plain arithmetic half as long again.
    */
-  public static int[] HITS = new int[PROBE_COUNT];
+  public static final int[] HITS = new int[PROBE_COUNT];
 
   private static int[] global = new int[0];
   private static long[] evaluating = new long[0];
@@ -115,20 +117,18 @@ public final class Supercov {
     }
   }
 
-  /** Prepares the runtime for a run of {@code probes} probes. */
-  public static synchronized void arm(int probes, int[] conditions) {
+  /** Prepares the runtime for a run of decisions this wide each. */
+  public static synchronized void arm(int[] conditions) {
     // A project running both JUnit and TestNG installs two listeners in one
     // JVM, and each arms the runtime at its own start. Re-arming would throw
     // away everything the framework that went first had recorded, so a second
     // call describing the same run is left alone.
-    if (armed && HITS.length == probes && widths.length == conditions.length) {
+    if (armed && widths.length == conditions.length) {
       return;
     }
-    // Already the right size from PROBE_COUNT in the ordinary case; this is
-    // what makes a differently-sized run, or a second one, start clean.
     armed = true;
-    HITS = new int[probes];
-    global = new int[probes];
+    java.util.Arrays.fill(HITS, 0);
+    global = new int[HITS.length];
     widths = conditions;
     evaluating = new long[conditions.length];
     truth = new long[conditions.length];
@@ -497,6 +497,29 @@ public final class Supercov {
     return value;
   }
 
+  /**
+   * Records how a path decision ended: {@code a ? path("&&", b ? E : E) : E}
+   * for {@code a && b}. Each end is a probe of its own, passed doubled with
+   * the outcome in the lowest bit. The engine reads the vector and the branch
+   * from which end was reached ({@code GoProbeTarget::End}), so a decision
+   * costs one store however many conditions it has.
+   */
+  public static boolean bk(int end) {
+    int probe = end >> 1;
+    if (probe >= 0 && probe < HITS.length) {
+      HITS[probe] = 2;
+    }
+    return (end & 1) != 0;
+  }
+
+  /**
+   * The rest of a path decision. The operator cannot be taken out of the
+   * source, so it is passed as text and ignored.
+   */
+  public static int path(String operator, int end) {
+    return end;
+  }
+
   private static synchronized void remember(int id, long key) {
     recentSecond[id] = recentFirst[id];
     recentFirst[id] = key;
@@ -586,8 +609,7 @@ public final class Supercov {
   /** Writes the evidence transport the engine reads. */
   public static synchronized void write(String path) throws IOException {
     harvest();
-    try (DataOutputStream out =
-        new DataOutputStream(new BufferedOutputStream(new FileOutputStream(path), 1 << 20))) {
+    try (Output out = new Output(path)) {
       putLong(out, global.length);
       for (int value : global) {
         putLong(out, value);
@@ -625,15 +647,29 @@ public final class Supercov {
         // A record harvested more than once (a class's setup, around each
         // of its tests) holds a probe once per harvest: one entry each, with
         // every bit any harvest saw.
-        java.util.Map<Integer, Integer> probes = new java.util.TreeMap<>();
-        for (int[] hit : record.probes) {
-          Integer seen = probes.get(hit[0]);
-          probes.put(hit[0], seen == null ? hit[1] : seen | hit[1]);
+        // In probe order, as packed longs: a probe's index above its bits,
+        // so sorting orders by index and puts a probe's harvests together.
+        long[] packed = new long[record.probes.size()];
+        for (int at = 0; at < packed.length; at++) {
+          int[] hit = record.probes.get(at);
+          packed[at] = ((long) hit[0] << 32) | (hit[1] & 0xFFFFFFFFL);
         }
-        putLong(out, probes.size());
-        for (java.util.Map.Entry<Integer, Integer> hit : probes.entrySet()) {
-          putLong(out, hit.getKey());
-          putLong(out, hit.getValue());
+        java.util.Arrays.sort(packed);
+        int distinct = 0;
+        for (int at = 0; at < packed.length; at++) {
+          if (at == 0 || (packed[at] >>> 32) != (packed[at - 1] >>> 32)) {
+            distinct++;
+          }
+        }
+        putLong(out, distinct);
+        for (int at = 0; at < packed.length; ) {
+          long index = packed[at] >>> 32;
+          int bits = 0;
+          for (; at < packed.length && (packed[at] >>> 32) == index; at++) {
+            bits |= (int) packed[at];
+          }
+          putLong(out, index);
+          putLong(out, bits);
         }
         putLong(out, record.vectors.size());
         for (long[] hit : record.vectors) {
@@ -1239,29 +1275,15 @@ public final class Supercov {
   }
 
   public static int wadd(int slot, int a, int b) {
-    int result = a + b;
-    boolean same;
-    try {
-      int mutant = a - b;
-      same = result == mutant;
-    } catch (ArithmeticException thrown) {
-      same = false;
-    }
-    value(slot, sameOrDiffers(same));
-    return result;
+    // `a + b` and `a - b` are the same exactly where `b + b` is zero.
+    value(slot, sameOrDiffers(b + b == 0));
+    return a + b;
   }
 
   public static long wadd(int slot, long a, long b) {
-    long result = a + b;
-    boolean same;
-    try {
-      long mutant = a - b;
-      same = result == mutant;
-    } catch (ArithmeticException thrown) {
-      same = false;
-    }
-    value(slot, sameOrDiffers(same));
-    return result;
+    // `a + b` and `a - b` are the same exactly where `b + b` is zero.
+    value(slot, sameOrDiffers(b + b == 0));
+    return a + b;
   }
 
   public static float wadd(int slot, float a, float b) {
@@ -1291,29 +1313,15 @@ public final class Supercov {
   }
 
   public static int wsub(int slot, int a, int b) {
-    int result = a - b;
-    boolean same;
-    try {
-      int mutant = a + b;
-      same = result == mutant;
-    } catch (ArithmeticException thrown) {
-      same = false;
-    }
-    value(slot, sameOrDiffers(same));
-    return result;
+    // `a + b` and `a - b` are the same exactly where `b + b` is zero.
+    value(slot, sameOrDiffers(b + b == 0));
+    return a - b;
   }
 
   public static long wsub(int slot, long a, long b) {
-    long result = a - b;
-    boolean same;
-    try {
-      long mutant = a + b;
-      same = result == mutant;
-    } catch (ArithmeticException thrown) {
-      same = false;
-    }
-    value(slot, sameOrDiffers(same));
-    return result;
+    // `a + b` and `a - b` are the same exactly where `b + b` is zero.
+    value(slot, sameOrDiffers(b + b == 0));
+    return a - b;
   }
 
   public static float wsub(int slot, float a, float b) {
@@ -1751,9 +1759,57 @@ public final class Supercov {
   }
 
   /** Little-endian, matching every other Supercov transport. */
-  private static void putLong(DataOutputStream out, long value) throws IOException {
-    for (int shift = 0; shift < 64; shift += 8) {
-      out.write((int) ((value >>> shift) & 0xFF));
+  private static void putLong(Output out, long value) throws IOException {
+    out.putLong(value);
+  }
+
+  /**
+   * The evidence file, written through one buffer of its own: a run's
+   * evidence is millions of little-endian longs, and passing each byte through
+   * a synchronized stream was most of the time a test JVM spent writing it.
+   */
+  private static final class Output implements java.io.Closeable {
+    private final FileOutputStream file;
+    private final byte[] buffer = new byte[1 << 20];
+    private int position;
+
+    Output(String path) throws IOException {
+      file = new FileOutputStream(path);
+    }
+
+    void putLong(long value) throws IOException {
+      if (position + 8 > buffer.length) {
+        flush();
+      }
+      for (int shift = 0; shift < 64; shift += 8) {
+        buffer[position++] = (byte) (value >>> shift);
+      }
+    }
+
+    void write(byte[] bytes) throws IOException {
+      if (bytes.length > buffer.length - position) {
+        flush();
+      }
+      if (bytes.length > buffer.length) {
+        file.write(bytes);
+        return;
+      }
+      System.arraycopy(bytes, 0, buffer, position, bytes.length);
+      position += bytes.length;
+    }
+
+    private void flush() throws IOException {
+      file.write(buffer, 0, position);
+      position = 0;
+    }
+
+    @Override
+    public void close() throws IOException {
+      try {
+        flush();
+      } finally {
+        file.close();
+      }
     }
   }
 
@@ -1787,7 +1843,7 @@ public final class Supercov {
    * that instant can lose that bit; rare, and only between windows.
    */
   private static void serve(String directory) {
-    arm(PROBE_COUNT, SERVER_WIDTHS);
+    arm(SERVER_WIDTHS);
     final File file =
         new File(
             directory,
