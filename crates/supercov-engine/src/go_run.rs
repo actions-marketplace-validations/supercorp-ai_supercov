@@ -287,6 +287,7 @@ fn stable_evidence_directory(root: &Path, workspace: &Path) -> PathBuf {
 fn fresh_evidence_directory(root: &Path, directory: &Path) -> Result<(), String> {
     crate::lifecycle::remove_scratch_tree_deferred(root, directory)
         .map_err(said)
+        // fault-site: go-run.fresh-evidence-directory
         .and_then(|_| fs::create_dir_all(directory).map_err(said))
 }
 
@@ -575,6 +576,7 @@ fn instrument_workspace(
                 }
                 unattributed.extend(file.unattributed.iter().cloned());
                 // Written also when nothing in it changed, for its name.
+                // fault-site: go-run.instrument-workspace.write-test
                 write(
                     &path,
                     &named_for_the_project(
@@ -967,19 +969,27 @@ pub fn run_direct_go(
             .then(|| go_recorder(&work_directory))
             .flatten();
         let kept_tools = root.join(".supercov/cache/go-tools");
+        let ran_before = crate::go_tools::ran_before(&kept_tools);
+        let unchanged = crate::go_tools::unchanged(
+            &kept_tools,
+            &serde_json::to_string(&integrity.fingerprint).expect("plain data"),
+        );
+        let ambient_flags = std::env::var("GOFLAGS").ok();
+        // A pass over the mutants builds with the flags recorded: the
+        // command's own.
+        let measured_command = if recorder.is_some() {
+            request.command.clone()
+        } else {
+            crate::go_tools::without_debug_information(&request.command, ambient_flags.as_deref())
+        };
         let command = crate::go_tools::with_kept_tools(
-            &request.command,
-            std::env::var("GOFLAGS").ok().as_deref(),
+            &measured_command,
+            ambient_flags.as_deref(),
             request
                 .program
                 .as_deref()
-                .filter(|_| crate::go_tools::ran_before(&kept_tools)),
+                .filter(|_| ran_before && unchanged),
             &kept_tools,
-            crate::go_tools::Kept::for_run(
-                &kept_tools,
-                &serde_json::to_string(&integrity.fingerprint).expect("plain data"),
-                instrumented.packages.len(),
-            ),
         );
         let test_started = Instant::now();
         let tests_began = std::time::SystemTime::now();

@@ -49,6 +49,13 @@ Where the time goes:
 | Batch a file's doctests into one rustdoc (#388) | bytes (168 doctests) 4.53× → 3.11×; semver (4 doctests) slightly slower | Kept |
 | Split a large file's doctests into parts across cores | bytes unchanged (10.4–10.6 s) | Dropped |
 | Dropping probes inside straight-line code | Would credit statements a panic skipped | Not done (inexact) |
+| After an edit, number the edited file's probes in the place it had, keep the times of unchanged files, and tell a crate built before the edit by its stamp: only the edited crate is built again | ripgrep after an edit 13.92 → 8.62 s (`cargo llvm-cov` 11.38, plain 6.01) | Kept |
+| Caches (transforms, the compiled recorder, the build's description) written without waiting for the disk; each is checked when read | semver after an edit, with the row above and below, 0.93 → 0.64 s (`cargo llvm-cov` 0.66) | Kept |
+| The code only `SUPERCOV_MUTANTS=1` uses left out of ordinary runs | a rebuild of semver 492 → 459 ms, bytes 1,215 → 1,099 ms | Kept |
+| The embedded copy of the recorder left out where the compiled one is used | nothing (459 → 456 ms, 1,099 → 1,131 ms) | Dropped |
+| A condition handed to its probe as `!!(…)`, not through a generic function | bytes: rebuild 1,190 → 1,124 ms, its hottest test 1,424 → 1,345 ms | Kept |
+| Probes calling the recorder with no wrapper between; a hit's "seen" byte read inline | hottest test 1,425 and 1,379 ms against 1,345, and rebuilds slower | Dropped |
+| What each kind of probe costs bytes' hottest test (one removed at a time; plain 677 ms, measured 1,089) | statements 170 ms, function entries 119, conditions 57, assertions 53; with none it runs as fast as plain | Measured |
 
 **Remaining on bytes:**
 - About 30% is one test running instrumented code in a hot loop.
@@ -65,6 +72,8 @@ Where the time goes:
 | Go: probes store into a global array of a constant size, not a slice (no bounds check to compile) | after an edit, against `-cover` in the same job: cobra 1.37 → 1.25×, gin 1.26 → 1.16×; unchanged cobra 1.05 → 0.98× | Kept |
 | Go: an `if` with one condition stored by its arms instead of through an inlined call | 15 rounds on one machine: cobra after an edit 1.423 → 1.409 s, gin 2.234 → 2.239; unchanged runs the same | Dropped |
 | Go: what the probes cost the compiler, one part removed at a time (13 builds each on Actions) | cobra 220 ms, plain 163: branch and condition calls 23, stores 14, line marks 4; gin 301, plain 234: 36, 10, 7. Perfect probes would save about 40 ms a build of a 300 ms gap after an edit | Measured |
+| Go: tools started through Supercov only where nothing changed; no debug information compiled | `go test` after an edit, 15 rounds on one machine: cobra 1.653 → 1.539 s without the wrapper → 1.478 s without debug information (`-coverprofile` 1.425), gin 2.540 → 2.363 → 2.264 (2.343). The first repeat after an edit links again (cobra 0.42 → 0.55 s), later ones do not | Kept |
+| The project's copy swapped in without syncing its directories | cobra on Actions, 40 rounds: with another process writing to the disk 1.243 → 1.060 s (`go test -cover` 0.847); on a quiet disk the same. With no sync at all, saving the run included, 0.854 s | Kept; saving the run still syncs |
 | Fixed evidence path, so Go's build cache reuses test packages (#362) | gin 3.5× → 1.84×, cobra 3.5× → 2.25×; test command 2.27 → 1.07 s | Kept |
 
 **Left:** about 0.3 s per run to copy and re-instrument the workspace.
