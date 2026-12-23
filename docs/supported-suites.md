@@ -66,7 +66,7 @@ Supercov reports the level it actually observed. It does not guess.
 | --- | --- | --- |
 | Playwright | Exact per test, worker, retry, outcome, action, and assertion phase | Yes: each test's mutant travels with its requests |
 | Vitest | Exact per test, with setup execution kept separate; Browser Mode included | Yes, Browser Mode included |
-| Jest | Exact per test, including parameterized tests, with the user's own configuration, setup files and reporters kept; the configuration is read from Jest 27 on (before 29.3 through `jest-config`'s own build) | Yes |
+| Jest | Exact per test, including parameterized tests, with the user's own configuration, setup files and reporters kept; the configuration is read from Jest 27 on (before 29.3 through `jest-config`'s own build); `projects` in any form, each project's tests its own | Yes |
 | `node:test` | Exact per test | Yes |
 | `bun:test` (Bun 1.2.17 and 1.4.4 verified) | Exact test-body coverage, including concurrent and parameterized tests; lifecycle hooks recorded as setup | Yes |
 | Mocha | Exact per test and retry, `--parallel` included, with setup execution kept separate | Yes |
@@ -537,7 +537,7 @@ when you set it, list the Python directories as well.
 
 | Runner | Attribution | Current requirement | Mutation testing |
 | --- | --- | --- | --- |
-| RSpec | Exact example and before/example/after phase identity | Ruby 3.4 or newer for full measurement; run with `npx supercov -- rspec` or `bundle exec rspec` | Yes |
+| RSpec | Exact example and before/example/after phase identity | Ruby 3.3 or newer; run with `npx supercov -- rspec` or `bundle exec rspec` | Yes |
 | Minitest (including Minitest::Spec and ActiveSupport::TestCase) | Exact test and setup/test/teardown identity; skips recorded | `ruby -Itest ...`, `rake test`, `rails test` | Yes |
 | test-unit | Exact test and setup/test/teardown identity; omissions and pendings recorded | `ruby -Itest ...`, `rake test` | Yes (test-unit 3.7 verified) |
 | parallel_tests, Rails process workers | Exact per worker process | Workers inherit the run through `RUBYOPT`; verified on a Rails app with bootsnap, Zeitwerk and two forked workers | Not verified |
@@ -559,8 +559,8 @@ through `RUBYOPT`; application files on disk and their backtrace line numbers
 stay unchanged. Code that uses Ruby's `Coverage` itself -- SimpleCov, or
 a tool that starts it in a process it spawns -- gets a view of its own: not
 running until it starts it, with the modes it asks for, and cleared or stopped
-for it alone. A mode Supercov's own Coverage lacks (`lines`, `eval`, and on
-Ruby 3.4+ `branches` or `methods`) restarts it, so a file compiled before
+for it alone. A mode Supercov's own Coverage lacks (`lines`, `eval`,
+`branches` or `methods`) restarts it, so a file compiled before
 then is not in the view, as Ruby measures only files compiled after
 `Coverage.start`. Where Supercov itself reads a file through `Coverage`
 (one it could not instrument), the run declares that restart. Ruby 3.3 applies no `Coverage` to a file compiled with

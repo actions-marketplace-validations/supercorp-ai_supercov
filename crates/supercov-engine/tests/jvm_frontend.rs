@@ -1815,29 +1815,20 @@ fn the_runtime_compiles_at_the_oldest_release_a_project_may_ask_for() {
     std::fs::remove_dir_all(root).ok();
 }
 
-/// A mutation run's JVMs end although a test leaves threads and a security
-/// manager that refuses the exit, and a test's own security manager works in
-/// a mutant's class loader: gson's `ReflectionAccessTest` broke both, so its
-/// run decided every mutant and then waited forever.
-#[test]
-fn a_mutant_jvm_ends_whatever_its_tests_left() {
-    let _building = common::building();
-    let (Some(javac), Some(java)) = (common::tool("javac"), common::tool("java")) else {
-        common::skip("jvm", "no JDK found");
-        return;
-    };
-    let root = temporary("strong-end");
+/// The strong pass's driver with an executor of static methods, and
+/// `Suite.java`, compiled into `out`.
+fn compile_driver(javac: &Path, root: &Path, suite: &str) {
     let runtime =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/jvm/com/supercorp/supercov");
     for name in ["Supercov.java", "SupercovStrongPass.java"] {
         write(
-            &root,
+            root,
             &format!("com/supercorp/supercov/{name}"),
             &std::fs::read_to_string(runtime.join(name)).expect("runtime"),
         );
     }
     write(
-        &root,
+        root,
         "com/supercorp/supercov/Driver.java",
         r#"package com.supercorp.supercov;
 
@@ -1855,7 +1846,45 @@ public class Driver implements SupercovStrongPass.Executor {
         .invoke(null);
   }
 
+  @Override
+  public Object unit(SupercovStrongPass.Test test) {
+    return test.name.startsWith("unit") ? test.name : null;
+  }
+
+  @Override
+  public boolean groups(SupercovStrongPass.Test test) {
+    return test.name.startsWith("grouped");
+  }
+
+  @Override
+  public void executeTogether(
+      java.util.List<SupercovStrongPass.Test> tests, SupercovStrongPass.Group group) {
+    for (SupercovStrongPass.Test test : tests) {
+      java.util.List<SupercovStrongPass.Test> one = java.util.Collections.singletonList(test);
+      group.started(one);
+      SupercovStrongPass.Outcome outcome = new SupercovStrongPass.Outcome();
+      try {
+        execute(test, outcome);
+        group.passed(one);
+      } catch (Throwable error) {
+        group.notPassed(one);
+      }
+    }
+  }
+
+  static void check(boolean expected, String argument) {
+    if (SupercovStrongPass.inherited(argument) != expected) {
+      throw new AssertionError(argument);
+    }
+  }
+
   public static void main(String[] args) {
+    check(true, "-Xmx128m");
+    check(true, "-javaagent:/m2/mockito-core-5.12.0.jar");
+    check(true, "-javaagent:/org.jacoco.agent/agent.jar");
+    check(false, "-javaagent:/m2/org.jacoco.agent-0.8.6-runtime.jar=destfile=/a/b.exec");
+    check(false, "-javaagent:jacocoagent.jar");
+    check(false, "-agentlib:jdwp=transport=dt_socket");
     if (args.length == 0) {
       SupercovStrongPass.runEverywhere(new Driver(), "com.supercorp.supercov.Driver");
     } else {
@@ -1865,9 +1894,68 @@ public class Driver implements SupercovStrongPass.Executor {
 }
 "#,
     );
-    write(
+    write(root, "Suite.java", suite);
+    let compile = Command::new(javac)
+        .args(["-nowarn", "-d", "out", "Suite.java"])
+        .args(
+            ["Supercov", "SupercovStrongPass", "Driver"]
+                .map(|name| format!("com/supercorp/supercov/{name}.java")),
+        )
+        .current_dir(root)
+        .output()
+        .expect("javac");
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+}
+
+/// Runs `pass/plan` in two JVMs, and gives it a minute.
+fn run_pass(java: &Path, root: &Path, options: &[&str]) {
+    let mut pass = Command::new(java)
+        .args(options)
+        .args(["-cp", "out", "com.supercorp.supercov.Driver"])
+        .current_dir(root)
+        .env("SUPERCOV_STRONG_JVM_PLAN", root.join("pass/plan"))
+        .env("SUPERCOV_STRONG_RESULTS", root.join("pass/results"))
+        .env("SUPERCOV_STRONG_CLAIMS", root.join("pass/claims"))
+        .env("SUPERCOV_STRONG_BASELINES", root.join("pass/baselines"))
+        .env("SUPERCOV_STRONG_JVMS", "2")
+        .spawn()
+        .expect("java");
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = pass.try_wait().expect("wait") {
+            break Some(status);
+        }
+        if started.elapsed().as_secs() > 60 {
+            pass.kill().ok();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "the pass did not end: {status:?}"
+    );
+}
+
+/// A mutation run's JVMs end although a test leaves threads and a security
+/// manager that refuses the exit, and a test's own security manager works in
+/// a mutant's class loader: gson's `ReflectionAccessTest` broke both, so its
+/// run decided every mutant and then waited forever.
+#[test]
+fn a_mutant_jvm_ends_whatever_its_tests_left() {
+    let _building = common::building();
+    let (Some(javac), Some(java)) = (common::tool("javac"), common::tool("java")) else {
+        common::skip("jvm", "no JDK found");
+        return;
+    };
+    let root = temporary("strong-end");
+    compile_driver(
+        &javac,
         &root,
-        "Suite.java",
         r#"import java.security.Permission;
 
 public class Suite {
@@ -1919,55 +2007,208 @@ public class Suite {
 }
 "#,
     );
-    let compile = Command::new(&javac)
-        .args(["-nowarn", "-d", "out", "Suite.java"])
-        .args(
-            ["Supercov", "SupercovStrongPass", "Driver"]
-                .map(|name| format!("com/supercorp/supercov/{name}.java")),
-        )
-        .current_dir(&root)
-        .output()
-        .expect("javac");
-    assert!(
-        compile.status.success(),
-        "{}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
     write(
         &root,
         "pass/plan",
         "T\t0\tSuite\trestores\t1\nT\t1\tSuite\tleaves\t1\nM\t0\tfirst\t0\t0\t.\t0\nM\t1\tsecond\t0\t1\t.\t1\n",
     );
-    let mut pass = Command::new(&java)
-        .args(["-cp", "out", "com.supercorp.supercov.Driver"])
-        .current_dir(&root)
-        .env("SUPERCOV_STRONG_JVM_PLAN", root.join("pass/plan"))
-        .env("SUPERCOV_STRONG_RESULTS", root.join("pass/results"))
-        .env("SUPERCOV_STRONG_CLAIMS", root.join("pass/claims"))
-        .env("SUPERCOV_STRONG_JVMS", "2")
-        .spawn()
-        .expect("java");
-    let started = std::time::Instant::now();
-    let status = loop {
-        if let Some(status) = pass.try_wait().expect("wait") {
-            break Some(status);
-        }
-        if started.elapsed().as_secs() > 60 {
-            pass.kill().ok();
-            break None;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    };
-    assert!(
-        status.is_some_and(|status| status.success()),
-        "the pass did not end: {status:?}"
-    );
+    run_pass(&java, &root, &[]);
     let results = std::fs::read_to_string(root.join("pass/results")).expect("results");
     for id in ["first", "second"] {
         assert!(
             results.contains(&format!(r#""id":"{id}","status":"survived""#)),
             "{results}"
         );
+    }
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// What a mutant's verdict says when its test never ends, at a switch or
+/// away from one, takes the heap, fails without the mutant or only the first
+/// time it is run, or takes longer here than its limit allows without the
+/// mutant too; and when its tests are run in parts by both JVMs, or several
+/// in one execution.
+#[test]
+fn a_mutant_is_judged_by_what_it_does_to_a_test_that_passes_without_it() {
+    let _building = common::building();
+    let (Some(javac), Some(java)) = (common::tool("javac"), common::tool("java")) else {
+        common::skip("jvm", "no JDK found");
+        return;
+    };
+    let root = temporary("strong-verdicts");
+    compile_driver(
+        &javac,
+        &root,
+        r#"import com.supercorp.supercov.Supercov;
+
+public class Suite {
+  public static void passes() {}
+
+  public static void kills() {
+    if (Supercov.on(0, 1)) {
+      throw new AssertionError("killed");
+    }
+  }
+
+  public static void loopsAtItsSwitch() {
+    while (Supercov.on(0, 2)) {}
+  }
+
+  public static void loopsElsewhere() {
+    boolean on = Supercov.on(0, 3);
+    while (on) {
+      Thread.yield();
+    }
+  }
+
+  public static void takesTheHeap() {
+    java.util.List<int[]> held = new java.util.ArrayList<>();
+    while (Supercov.on(0, 4)) {
+      held.add(new int[1 << 20]);
+    }
+  }
+
+  public static void fails() {
+    throw new AssertionError("always");
+  }
+
+  // Takes longer than its limit, which a measured run of 1 ms gives.
+  public static void isSlowerHere() throws Exception {
+    boolean on = Supercov.on(0, 9);
+    Thread.sleep(on ? 5600 : 5500);
+  }
+
+  public static void groupedPasses() {}
+
+  public static void groupedKills() {
+    if (Supercov.on(0, 10)) {
+      throw new AssertionError("killed");
+    }
+  }
+
+  // Its failure in the group says nothing: alone it passes.
+  public static void groupedFailsInAGroup() {
+    if (Thread.currentThread().getName().endsWith("-group")) {
+      throw new AssertionError("in a group");
+    }
+  }
+
+  public static void groupedLoops() {
+    while (Supercov.on(0, 11)) {}
+  }
+
+  public static void groupedNeverEnds() {
+    boolean on = Supercov.on(0, 12);
+    while (on) {
+      Thread.yield();
+    }
+  }
+
+  static int times = 0;
+
+  public static void unitOfTwo() {
+    if (++times > 1) {
+      throw new AssertionError("run twice");
+    }
+  }
+
+  public static void failsTheFirstTime() throws Exception {
+    // Of all the JVMs: the class path is the build's.
+    String here = Suite.class.getProtectionDomain().getCodeSource().getLocation().getPath();
+    if (new java.io.File(here, "ran").createNewFile()) {
+      throw new AssertionError("first");
+    }
+  }
+}
+"#,
+    );
+    // Tests of 3 s in the measured run are a part each.
+    write(
+        &root,
+        "pass/plan",
+        "T\t0\tSuite\tpasses\t3000\nT\t1\tSuite\tkills\t3000\nT\t2\tSuite\tloopsAtItsSwitch\t1\n\
+         T\t3\tSuite\tloopsElsewhere\t1\nT\t4\tSuite\ttakesTheHeap\t1\nT\t5\tSuite\tfails\t1\n\
+         T\t6\tSuite\tfailsTheFirstTime\t1\nT\t7\tSuite\tpasses\t3000\n\
+         T\t8\tSuite\tisSlowerHere\t1\n\
+         T\t9\tSuite\tgroupedPasses\t1\nT\t10\tSuite\tgroupedFailsInAGroup\t1\n\
+         T\t11\tSuite\tgroupedKills\t1\nT\t12\tSuite\tgroupedLoops\t1\n\
+         T\t13\tSuite\tgroupedNeverEnds\t1\nT\t14\tSuite\tunitOfTwo\t1\n\
+         T\t15\tSuite\tunitOfTwo\t1\n\
+         M\t0\tkilled\t0\t1\t.\t0,1,7\nM\t1\tswitch\t0\t2\t.\t2\nM\t2\telsewhere\t0\t3\t.\t3\n\
+         M\t3\theap\t0\t4\t.\t4\nM\t4\tfirst\t0\t6\t.\t6\nM\t5\tparts\t0\t7\t.\t0,1,7\n\
+         M\t6\tunpassable\t0\t8\t.\t5\nM\t7\tslower\t0\t9\t.\t8\n\
+         M\t8\tgroup killed\t0\t10\t.\t9,10,11,12\n\
+         M\t9\tgroup survived\t0\t13\t.\t9,10,11,12,13\n\
+         M\t10\tgroup switch\t0\t11\t.\t9,10,12,11\n\
+         M\t11\tgroup elsewhere\t0\t12\t.\t9,10,13,11\n\
+         M\t12\tunit\t0\t14\t.\t14,15,0\n",
+    );
+    run_pass(&java, &root, &["-Xmx128m"]);
+    let results = std::fs::read_to_string(root.join("pass/results")).expect("results");
+    let verdict = |id: &str| {
+        let line = results
+            .lines()
+            .filter(|line| line.contains(&format!(r#""id":"{id}""#)))
+            .collect::<Vec<_>>();
+        assert_eq!(line.len(), 1, "{id}: {results}");
+        serde_json::from_str::<serde_json::Value>(line[0]).expect("json")
+    };
+    for (id, killer) in [
+        ("group killed", "groupedKills"),
+        ("group switch", "groupedLoops"),
+        ("group elsewhere", "groupedNeverEnds"),
+    ] {
+        assert_eq!(verdict(id)["killedBy"], killer, "{results}");
+    }
+    for (id, status, tests, reason) in [
+        ("killed", "killed", 2, Some("java.lang.reflect.Invocation")),
+        (
+            "switch",
+            "timeout",
+            1,
+            Some("the mutant passed its evaluation limit"),
+        ),
+        ("elsewhere", "timeout", 1, Some("ran past its time limit")),
+        ("heap", "timeout", 1, Some("the mutant ")),
+        ("first", "survived", 1, None),
+        ("parts", "survived", 3, None),
+        ("slower", "survived", 1, None),
+        ("unpassable", "survived", 0, Some("no-passing-candidate")),
+        (
+            "group killed",
+            "killed",
+            3,
+            Some("java.lang.reflect.Invocation"),
+        ),
+        ("group survived", "survived", 5, None),
+        (
+            "group switch",
+            "timeout",
+            3,
+            Some("the mutant passed its evaluation limit"),
+        ),
+        (
+            "group elsewhere",
+            "timeout",
+            3,
+            Some("ran past its time limit"),
+        ),
+        ("unit", "survived", 3, None),
+    ] {
+        let verdict = verdict(id);
+        assert_eq!(verdict["status"], status, "{id}: {verdict}");
+        assert_eq!(verdict["tests"], tests, "{id}: {verdict}");
+        assert_eq!(
+            verdict["reason"].as_str().is_some(),
+            reason.is_some(),
+            "{id}: {verdict}"
+        );
+        if let Some(reason) = reason {
+            assert!(
+                verdict["reason"].as_str().unwrap().starts_with(reason),
+                "{id}: {verdict}"
+            );
+        }
     }
     std::fs::remove_dir_all(root).ok();
 }

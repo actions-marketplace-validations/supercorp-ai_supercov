@@ -874,19 +874,24 @@ does, one test at a time by the name the measured run recorded.
 - **A test class's own work** (`@BeforeAll`, `@AfterAll`, a `@MethodSource`,
   a static initializer, JUnit 4's `@BeforeClass`, a Kotest spec's body) is
   credited to every test of its class: a mutant there runs against them.
-- **Baselines**: each test runs twice without a mutant before any mutant
-  runs against it; one that fails then is no candidate, and a kill is
-  confirmed by running the killing test again without the mutant.
-- **Time limits**: the longer of the test's measured time and its baseline,
-  × 1.5, at least 1 s; a mutant past it waits for a second round with × 3
-  and 10 s, past which it is a `timeout`. A mutant whose code loops past a
-  million evaluations is stopped there. A loop that fills the JVM heap
-  before the timer fires also counts as a `timeout` once the same test
-  passes again without the mutant. The reason names the limit it hit.
+- **Baselines**: a test that passes with the mutant on cannot kill it, so a
+  test runs without a mutant only once one fails it. A kill needs the test to
+  fail with the mutant, pass without it and, the first time this happens to
+  it, fail with the mutant again; a test that fails without it is no
+  candidate.
+- **Time limit**: three times what the test takes, and 5 s (PIT's is 1.25
+  times, and 4 s); past it the mutant is a `timeout`. Time the test did not
+  get a processor in is not counted against it, up to half the limit again.
+  While a test runs well past what it takes, another JVM takes its JVM's
+  place. A loop that fills the JVM heap before its limit also counts as a
+  `timeout` once the same test passes again without the mutant. The reason
+  names the limit it hit.
 - **Several JVMs** (`SUPERCOV_STRONG_JVMS`, by default half the machine's
   processors, at most eight) share the pass; each works in a directory of
   its own made of links to the project's files, so the files one JVM's test
-  makes or deletes are not another's.
+  makes or deletes are not another's. A mutant whose tests took more than
+  2 s in the measured run is run in parts, so JVMs with nothing left to do
+  share it.
 - **Stopping**: `--budget` stops the pass; each mutant decided is kept for
   the next pass.
 
@@ -1099,22 +1104,28 @@ test reaches.
 Eight public projects pinned to a tag (`benchmarks/mutation-jvm/`), every
 mutant joined by file, line, mutator and PIT's description (`supercov runs
 latest mutants pit`): PIT as a team runs it (each mutant until its first
-kill) and Supercov's measured run and strong pass, over the same source files
-in shards of each project, on GitHub's `ubuntu-latest` (4 vCPUs), 4 PIT
-threads and 4 JVMs for the strong pass, 2026-11-27
-(`.github/workflows/mutation-jvm.yml`). Times are summed over each tool's
-jobs, in seconds; each Supercov job measures the whole suite once.
+kill) and Supercov's measured run and strong pass, over the same source
+files, each project whole in one job, on GitHub's `ubuntu-latest` (4 vCPUs),
+4 PIT threads and 4 JVMs for the strong pass, 2026-12-23
+(`.github/workflows/mutation-jvm.yml`). Each tool ran once untimed first, so
+neither's downloads count. Times are in seconds, from one run. The runners
+differ, and the same project varies by up to half between runs: two more runs
+took 295 and 299 s on kotlinpoet, and 52 and 46 s on commons-csv.
 
-| Project | Shape | PIT mutants | Supercov mutants | Joined | Agree | Soundness violations | PIT | Supercov measured + strong |
+| Project | Shape | PIT mutants | Supercov mutants | Joined | Agree | Soundness violations | PIT | Supercov (measured + strong) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| commons-cli 1.9.0 | Java, JUnit 5, Maven | 882 | 882 | 881 | 879 | 1 | 98 | 29 + 186 |
-| commons-csv 1.12.0 | Java, JUnit 5, Maven | 720 | 719 | 717 | 717 | 0 | 147 | 56 + 194 |
-| typetools 0.6.3 | Java, TestNG, Maven | 216 | 216 | 216 | 213 | 3 | 28 | 14 + 49 |
-| java-diff-utils 4.12 | Java, JUnit 5, Maven, multi-module | 652 | 660 | 645 | 645 | 0 | 166 | 482 + 595 |
-| Apache Ant 1.10.15 `util` | Java, JUnit 4 under Ant's `<junit>` | 2,083 | 2,056 | 2,039 | 2,031 | 8 | 258 | 63 + 245 |
-| picnic 0.5.0 | Kotlin, JUnit 4, Gradle | 632 | 342 | 318 | 317 | 1 | 56 | 39 + 87 |
-| kotlinpoet 1.14.2 | Kotlin, JUnit 4, Gradle, 12 shards | 2,114 | 1,213 | 1,121 | 1,117 | 4 | 1,394 | 968 + 2,235 |
-| aedile 3.0.4 | Kotlin, Kotest, Gradle | — | 28 | — | — | — | — | 117 + 324 |
+| commons-cli 1.9.0 | Java, JUnit 5, Maven | 882 | 882 | 881 | 881 | 0 | 84 | 26 (6 + 20) |
+| commons-csv 1.12.0 | Java, JUnit 5, Maven | 720 | 719 | 717 | 717 | 0 | 99 | 86 (15 + 71) |
+| typetools 0.6.3 | Java, TestNG, Maven | 216 | 216 | 216 | 213 | 3 | 12 | 18 (7 + 11) |
+| java-diff-utils 4.12 | Java, JUnit 5, Maven, multi-module | 922 | 916 | 915 | 914 | 1 | 656 | 320 (30 + 289) |
+| Apache Ant 1.10.15 `util` | Java, JUnit 4 under Ant's `<junit>` | 2,083 | 2,056 | 2,039 | 2,032 | 7 | 84 | 83 (24 + 59) |
+| picnic 0.5.0 | Kotlin, JUnit 4, Gradle | 630 | 333 | 322 | 321 | 1 | 38 | 49 (20 + 29) |
+| kotlinpoet 1.14.2 | Kotlin, JUnit 4, Gradle | 2,172 | 1,188 | 1,167 | 1,163 | 4 | 483 | 453 (73 + 380) |
+| aedile 3.0.4 | Kotlin, Kotest, Gradle | — | 28 | — | — | — | — | 112 (36 + 76) |
+
+Supercov is slower on typetools and picnic, where it starts Maven or Gradle
+twice, to measure and to run the mutants, and the mutants themselves take a
+few seconds.
 
 PIT does not run Kotest, so aedile has no join: all 28 of its mutants are
 killed. Every soundness violation was checked, the mutant applied to the
@@ -1131,20 +1142,21 @@ source and the project's own suite run with it:
   code runs only copied into callers compiled before PIT mutates anything;
   `Taggable.kt:28` and `:63` are reached only by a JUnit 4 parameterized
   test whose names carry identity hashes, which PIT cannot select again.
-- **Supercov survived, PIT killed or timed out (3):** with the mutant applied,
-  the project's whole suite passes: commons-cli's `OptionBuilder.java:141`
-  and Ant's `FileUtils.java:1204` are killed in PIT's single JVM by state an
-  earlier test left; Ant's `VectorSet.java:228` makes `retainAll` slower
-  (its speed test passes in 5.7 s alone), a timeout in PIT's loaded JVMs and
-  within Supercov's second-round limit.
+- **Supercov survived, PIT killed (2):** with the mutant applied, the
+  project's whole suite passes: Ant's `FileUtils.java:1204` is killed in
+  PIT's single JVM by state an earlier test left, and java-diff-utils'
+  `MeyersDiff.java:130` passes all 131 tests.
+
+PIT's own verdicts vary between runs too: typetools' `TypeResolver.java:185`
+survived in some and was killed in one.
 
 Mutants one tool lists and the other does not: on the Java projects, a few
 (PIT's loop filters match some loops of a source shape and not others; a
 lambda whose return type the source does not show). On Kotlin, PIT mutates
 code kotlinc writes that has no source of its own (property accessors, null
 checks it adds, inlined standard-library code, `when` subject comparisons):
-`mutants pit` names each such mutant's category, and leaves 52 of
-kotlinpoet's and 11 of picnic's as `other`. Supercov's own extra Kotlin
+`mutants pit` names each such mutant's category, and leaves 38 of
+kotlinpoet's and 9 of picnic's as `other`. Supercov's own extra Kotlin
 mutants include operators on a type the source does not show that the
 compiler refuses (`unviable`). Details in `docs/design/jvm-mutation.md`.
 

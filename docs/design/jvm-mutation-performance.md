@@ -218,22 +218,70 @@ this run had no retry build) and 1,660 s against 1,745 s on kotlinpoet.
 Where commons-cli's strong pass goes now (shard 1, 42 s): the build and
 its compilation about 6 s, the JVMs' first round 4 to 14 s each, then two
 rounds of about 10.5 s for its seven mutants past the short limit, each a
-`timeout` only after the generous limit's 10 s. PIT, set the same way
-(`timeoutConstInMillis = 10000`), waits as long for each of its timeouts.
+`timeout` only after the generous limit's 10 s. PIT was set the same way
+then (`timeoutConstInMillis = 10000`); since 2026-12-22 it has its own 4 s.
+
+## Baselines on a failure only, parts, and no second round (2026-12-22)
+
+On kotlinpoet's shard 8 a JVM spent 22 of its 32 s on baselines: 1,214 runs
+of about 600 tests, before two mutants that survive 350 tests each. None of
+them was needed: only a test that fails with a mutant has to be known to
+pass without it. And those two mutants ran alone at the end, in two JVMs of
+four; on commons-cli the generous rounds were 20 of 35 s, seven mutants of
+10 s each. Now a baseline runs once a test fails, a mutant's long tests are
+run in parts by every JVM, a JVM whose test will not end is replaced while it
+waits, and a test's time comes from the measured run (`jvm-mutation.md`).
+
+| strong pass, 4 JVMs, a Mac with 15 cores | before | now |
+|---|---:|---:|
+| kotlinpoet `PropertySpec.kt`, `MemberName.kt` (56 mutants) | 49.5 s | 22 s |
+| commons-cli, 4 files (509 mutants) | 35 s | 20 s |
+| commons-cli, 4 files, 14 JVMs | 22 s | 16 s |
+
+Of kotlinpoet's 22 s, 15 are the build's. C1 alone and C2 take the same time
+now (20 s each on commons-cli; 15.9 and 17.3 s with 14 JVMs).
+
+## The likeliest killer first (2026-12-22)
+
+With every killing test of a mutant known (each candidate run, none stopping
+the mutant's run), an order can be judged by the time its tests take up to
+the first kill:
+
+| order | kotlinpoet, 427 mutants of 3 files | commons-cli, 4 files |
+|---|---:|---:|
+| the named test file's tests, then the fastest (before) | 447 s | 77 s |
+| shared words counted, the named file first | 185 s | 40 s |
+| shared words and the named file counted together, by time (now) | 120 s | 38 s |
+| and the tests that killed other mutants of the run | 103 s | 60 s |
+
+The last was left out: what a mutant is credited to would depend on the
+order the JVMs came to the others. The pass over kotlinpoet's 3 files took
+68 s instead of 108 s, over commons-cli's 4 files 10 s instead of 16 s.
+
+A test was also looked up again for every mutant it was a candidate of,
+which under TestNG loads its class and what that names: on typetools 25 of a
+JVM's 35 s in CI. And C1 alone is kept only where the JVMs leave no
+processor and no test runs for seconds.
+
+## Reach where Kotlin has no statement point (2026-12-22)
+
+kotlinpoet run whole, not in 12 shards, took 237 s in the pass, and 860 of
+its JVMs' 1,080 s were 85 mutants that every one of the 857 tests ran
+against. An expression body (`fun f() = e`) had its reach probe
+(`kotlin.run { reach; e }`); these were the conditions of `if`s in a getter's
+block, and in a lambda whose code runs later, which no point and no value
+probe places either. Each now takes the reach mark written before the
+innermost statement that holds it, inside the lambda where it is in one, one
+mark a statement. 77 of the 85 no test runs: they were `survived` and are
+`no-coverage`; every other verdict is as it was (1,046 killed, 9 timed out).
+
+| kotlinpoet whole, 4 threads, a Mac with 15 cores | measured run | pass | in all |
+|---|---:|---:|---:|
+| PIT 1.17.1 | | | 146 s |
+| before | 23 s | 237 s | 260 s |
+| now | 25 s | 80 s | 105 s |
 
 ## Next
-
-### Durations from the measured run
-
-A JVM test's measured duration is 0 in the plan (`OwnedTestEvidence` and
-the JVM runtime's evidence carry none), so each test's limits come from its
-baseline alone. Recording them would not make the limits tighter: a limit
-is 1.5 (or 3) times the longer of the measured time and the baseline, so a
-measured time only ever raises it, and the baseline (a fresh class loader,
-C1 in the pass's own JVMs) is the slower of the two. A tighter limit would
-have to drop the baseline from it, which changes which mutants reach the
-generous round and, there, which of them are timeouts: not a change that
-can keep every verdict. Left as is.
 
 ### One build for the measured run and the strong pass (not done)
 
@@ -253,20 +301,3 @@ not predicted either. The refusals are `+=` on a `val` whose `+=` is
 takes types the switcher does not have. A wrong guess would make a viable
 mutant `unviable`, and a switch form that compiles would turn `unviable`
 into a verdict.
-
-### Reach for Kotlin expression bodies
-
-A Kotlin expression body has no statement point, so a mutant in it is
-linked to no point and every test is its candidate unless a value probe
-recorded where it ran; on kotlinpoet 22 survivors had 857 candidates each,
-more than half of the runs with a mutant. A reach probe, placed only in a
-run measured for mutants (as the value probes are) and not counted as
-coverage: `fun f() = e` written `fun f() = run { Supercov.reach(slot); e }`
-(`run` is inline: the type `e` infers is the body's, a `return` in it still
-returns from `f`, a suspending call still suspends). Each mutant of the body
-takes the body's probe as its `probe`; `js_weak_mutation::pit_mutator`
-reads a reach probe that recorded nothing as `not-reached` and one that
-recorded as reached with infection unknown, so `strong_plan` keeps as
-candidates only the tests that ran the body. The probe's outcomes are one
-(`ran`); `jvm_strong::value_outcomes` and the runtime's probe table gain
-the kind.

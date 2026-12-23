@@ -7,7 +7,7 @@
     "targets": "org.apache.commons.cli.*",
     "junit5": true,
     "jdk": "21",
-    "shards": 2
+    "shards": 1
   },
   "commons-csv": {
     "repository": "https://github.com/apache/commons-csv.git",
@@ -17,7 +17,7 @@
     "targets": "org.apache.commons.csv.*",
     "junit5": true,
     "jdk": "21",
-    "shards": 3
+    "shards": 1
   },
   "typetools": {
     "repository": "https://github.com/jhalterman/typetools.git",
@@ -39,7 +39,7 @@
     "targets": "com.squareup.kotlinpoet.*",
     "junit5": false,
     "jdk": "17",
-    "shards": 12
+    "shards": 1
   },
   "picnic": {
     "repository": "https://github.com/JakeWharton/picnic.git",
@@ -70,7 +70,7 @@
     "antJvmArgs": "-Droot=ROOT,-Dbuild.tests.value=ROOT/build/testcases,-Dbuild.classes.value=ROOT/build/classes,-Dant.home=ANTHOME,-Doffline=true,-Djava.io.tmpdir=ROOT/build/testcases/tmp",
     "junit5": false,
     "jdk": "17",
-    "shards": 3
+    "shards": 1
   },
   "java-diff-utils": {
     "repository": "https://github.com/java-diff-utils/java-diff-utils.git",
@@ -80,7 +80,7 @@
     "targets": "com.github.difflib.*",
     "junit5": true,
     "jdk": "17",
-    "shards": 6
+    "shards": 1
   },
   "aedile": {
     "repository": "https://github.com/sksamuel/aedile.git",
