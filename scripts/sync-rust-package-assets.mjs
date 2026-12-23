@@ -118,6 +118,7 @@ const mappings = [
     "supercov/values.go",
     "supercov/strong.go",
     "supercov/mutants.go",
+    "supercov/size.go",
     "mutants/main.go",
     "mutants/go.mod",
   ]),
@@ -141,6 +142,7 @@ const mappings = [
     "supercov_rspec.rb",
     "supercov_runtime.rb",
     "supercov_strong.rb",
+    "supercov_kept.rb",
     "supercov_testunit.rb",
   ]),
 ];

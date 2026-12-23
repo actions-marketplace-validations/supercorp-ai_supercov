@@ -8,8 +8,21 @@
 // (answers.mjs) so binaries can be compared byte for byte.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+
+// What shows that a native tool measured the run: covered code, in a report
+// the run wrote (`file`, removed before it) or in what it printed. A project
+// can keep a tool from attaching without a word, as gson's own `argLine` kept
+// JaCoCo's agent, and an unmeasured run then stood as the tool's time.
+const reports = {
+  rust: { covered: /^TOTAL\s.*\s[1-9][\d.]*%/m },
+  python: { covered: /^TOTAL\s.*\s[1-9][\d.]*%/m },
+  go: { file: 'cover.out', covered: /^\S+:\S+ \d+ [1-9]\d*$/m },
+  ruby: { file: 'coverage/.last_run.json', covered: /"line":\s*[1-9]/ },
+  // The fifth column is the instructions covered.
+  jvm: { file: 'target/site/jacoco/jacoco.csv', covered: /^(?:[^,\n]*,){4}[1-9]/m },
+};
 
 const projects = {
   'rust-semver': {
@@ -53,12 +66,14 @@ const projects = {
   'go-cobra': {
     native: 'go test -count=1 -coverprofile=cover.out ./...',
     repo: 'https://github.com/spf13/cobra', ref: 'v1.8.1',
+    edit: ['command.go', (round) => `\nfunc supercovEdited() int { return ${round} }\n`],
     setup: 'go mod download',
     test: 'go test -count=1 ./...',
   },
   'go-gin': {
     native: 'go test -count=1 -coverprofile=cover.out ./...',
     repo: 'https://github.com/gin-gonic/gin', ref: 'v1.10.0',
+    edit: ['binding/binding.go', (round) => `\nfunc supercovEdited() int { return ${round} }\n`],
     setup: 'go mod download',
     test: 'go test -count=1 ./...',
   },
@@ -84,12 +99,15 @@ const projects = {
     test: 'bundle exec rake base_test TESTOPTS=--seed=1',
   },
   'jvm-gson': {
+    // Surefire's `argLine` in its POM replaces the one JaCoCo sets, so its
+    // agent never started: `@{argLine}` is how a project keeps both.
+    nativeSetup: "sed -i 's|<argLine>--illegal-access=deny</argLine>|<argLine>@{argLine} --illegal-access=deny</argLine>|' gson/pom.xml && grep -q '@{argLine}' gson/pom.xml",
+    nativeReport: 'gson/target/site/jacoco/jacoco.csv',
     native: 'mvn -q -B org.jacoco:jacoco-maven-plugin:0.8.13:prepare-agent test org.jacoco:jacoco-maven-plugin:0.8.13:report -pl gson',
     repo: 'https://github.com/google/gson', ref: 'gson-parent-2.11.0',
     setup: 'mvn -q -B -DskipTests install -pl gson -am && mvn -q -B test -pl gson',
     test: 'mvn -q -B test -pl gson',
   },
-  // Temporary: gson with Maven's own log, to see what the build does under Supercov on Linux.
   'jvm-commons-cli': {
     // Its parent POM runs JaCoCo 0.8.12 in the test phase: plain skips it.
     native: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip test org.jacoco:jacoco-maven-plugin:0.8.12:report',
@@ -201,7 +219,12 @@ function measure(variant, round, kind) {
     return;
   }
   if (variant === 'native') {
-    const { seconds, status } = shell(native, project.native, `${kind}-${round}-native`, true);
+    const report = reports[name.split('-')[0]];
+    const file = report.file && join(native, project.nativeReport ?? report.file);
+    if (file) rmSync(file, { force: true });
+    const { seconds, status, text } = shell(native, project.native, `${kind}-${round}-native`, true);
+    const written = file ? (existsSync(file) ? readFileSync(file, 'utf8') : '') : text;
+    assert.match(written, report.covered, `${kind}-${round}-native measured nothing: ${file ?? 'its output'} shows no covered code`);
     record({ project: name, variant, round, kind, seconds, status });
     return;
   }
@@ -234,9 +257,24 @@ const variants = ['plain', ...(native ? ['native'] : []), ...binaries.map(({ lab
 // The cold runs fill each clone's caches (Cargo's target, Go's build cache,
 // Supercov's instrumented build) and are reported apart.
 for (const variant of variants) measure(variant, 0, 'cold');
+// The second run in a checkout is the first to keep what a later one reuses
+// (Go's linked binaries, Ruby's compiled files), so it is reported apart too.
+for (const variant of variants) measure(variant, 0, 'second');
 for (let round = 0; round < rounds; round += 1) {
   const order = round % 2 === 0 ? variants : [...variants].reverse();
   for (const variant of order) measure(variant, round, 'warm');
+}
+
+// Right after an edit of one source file, where the project names one: each
+// round's edit is another, so nothing kept from an earlier round fits.
+if (project.edit) {
+  const [file, added] = project.edit;
+  const originals = new Map([plainDir, native, ...Object.values(dirs)].filter(Boolean).map((dir) => [dir, readFileSync(join(dir, file), 'utf8')]));
+  for (let round = 0; round < rounds; round += 1) {
+    for (const [dir, text] of originals) writeFileSync(join(dir, file), text + added(round));
+    for (const variant of round % 2 === 0 ? variants : [...variants].reverse()) measure(variant, round, 'edited');
+  }
+  for (const [dir, text] of originals) writeFileSync(join(dir, file), text);
 }
 
 // Diagnostics, apart from the timed rounds: where the measured run's time goes.
@@ -246,6 +284,21 @@ if (diagnose) {
   const diag = join(output, 'diag');
   mkdirSync(diag, { recursive: true });
   const workspace = join(dir, '.supercov', 'workspaces', 'workspace', `project-${diagnose.label}`);
+  if (name.startsWith('go-') && project.edit) {
+    // Every step of the build after an edit, with its times, for each
+    // variant; and each wait for the disk in an unchanged run.
+    const [file, added] = project.edit;
+    const commands = [['plain', plainDir, project.test], ['native', native, project.native], [diagnose.label, dir, `${diagnose.path} -- ${project.test}`]];
+    for (const [label, at, command] of commands.filter(([, at]) => at)) {
+      const text = readFileSync(join(at, file), 'utf8');
+      writeFileSync(join(at, file), text + added(1000));
+      shell(at, command.replace('go test', `go test -debug-actiongraph=${join(diag, `actions-${label}.json`)}`), `diag-go-actions-${label}`, true);
+      writeFileSync(join(at, file), text);
+    }
+    for (const attempt of [1, 2, 3, 4, 5]) {
+      shell(dir, `strace -f -tt -T -y -e trace=fsync,fdatasync,syncfs,sync_file_range,rename,renameat,renameat2 -o ${join(diag, `disk-${attempt}.txt`)} ${diagnose.path} -- ${project.test}`, `diag-go-disk-${attempt}`, true);
+    }
+  }
   if (name.startsWith('go-')) {
     // The instrumented copy run by plain go: build reuse and probe cost apart
     // from Supercov's own phases.
@@ -294,14 +347,18 @@ const median = (values) => {
   return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
 };
 const warm = (variant) => all.filter((sample) => sample.kind === 'warm' && sample.variant === variant);
-const cold = (variant) => all.find((sample) => sample.kind === 'cold' && sample.variant === variant);
+const once = (variant, kind) => all.find((sample) => sample.kind === kind && sample.variant === variant)?.seconds.toFixed(2);
+const edited = (variant) => {
+  const runs = all.filter((sample) => sample.kind === 'edited' && sample.variant === variant);
+  return runs.length ? median(runs.map((sample) => sample.seconds)).toFixed(2) : '';
+};
 const plain = median(warm('plain').map((sample) => sample.seconds));
 const lines = [
   `### ${name} (${project.repo} ${project.ref}: \`${project.test}\`)`,
   ...(native ? ['', `native: \`${project.native}\``] : []),
   '',
-  '| Variant | Cold s | Warm s (median) | Ratio | Init | Workspace | Adapter | Build | Test command | Publication | First query |',
-  '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+  '| Variant | Cold s | Second s | After an edit s (median) | Warm s (median) | Ratio | Init | Workspace | Adapter | Build | Test command | Publication | First query |',
+  '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
 ];
 for (const variant of variants) {
   const runs = warm(variant);
@@ -310,7 +367,7 @@ for (const variant of variants) {
     const values = runs.map((sample) => sample.timings?.[key]).filter((value) => typeof value === 'number');
     return values.length ? (median(values) / 1000).toFixed(2) : '';
   };
-  lines.push(`| ${variant} | ${cold(variant)?.seconds.toFixed(2)} | ${seconds.toFixed(2)} | ${(seconds / plain).toFixed(3)} | ${phase('initializationMs')} | ${phase('workspacePreparationMs')} | ${phase('adapterSetupMs')} | ${phase('instrumentedBuildMs')} | ${phase('testCommandMs')} | ${phase('evidencePublicationMs')} | ${runs[0]?.firstQuery === undefined ? '' : median(runs.map((sample) => sample.firstQuery)).toFixed(2)} |`);
+  lines.push(`| ${variant} | ${once(variant, 'cold')} | ${once(variant, 'second')} | ${edited(variant)} | ${seconds.toFixed(3)} | ${(seconds / plain).toFixed(3)} | ${phase('initializationMs')} | ${phase('workspacePreparationMs')} | ${phase('adapterSetupMs')} | ${phase('instrumentedBuildMs')} | ${phase('testCommandMs')} | ${phase('evidencePublicationMs')} | ${runs[0]?.firstQuery === undefined ? '' : median(runs.map((sample) => sample.firstQuery)).toFixed(2)} |`);
 }
 const statuses = all.map((sample) => `${sample.variant}:${sample.status}`);
 lines.push('', `Exit statuses: ${[...new Set(statuses)].join(', ')}`, '');
