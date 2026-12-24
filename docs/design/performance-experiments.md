@@ -39,6 +39,17 @@ Where the time goes:
 | Cheaper container-SDK export scan (skip listing big arrays) | 4.5 → 4.6 s, slightly slower; the earlier "−1 point" was noise | Dropped |
 | Activation sent as a raw CDP call, still awaited | 4.7 → 6.3 ms, slower | Dropped |
 | Time-stamped phase boundaries (unawaited, retroactive credit) | ≈0 gain | Dropped (earlier) |
+| First runs of ufo and commander beside each project's own coverage, unchanged suite (plain, native, Supercov) | ufo on Vitest with V8 1.19, 1.35, 1.64 s; commander on `node --test` 3.19, 4.03, 6.65 s: Supercov is behind on both | Measured |
+| Preload built-ins with `require` instead of `import`, SHA-256 of short texts and random names without `node:crypto` | 2–3 ms less per process alone; commander's 177 processes 8.71 → 8.72 s, ufo 2.59 → 2.55 s | Dropped |
+| Keep the project's file times in the copy, so ts-jest reuses its cache | commander on Jest 6.11 → 5.48 s unchanged, 6.26 → 5.63 s after an edit; every round faster | Shipped (#879) |
+| Share parsed source maps between the test files of a Jest worker | commander on Jest 6.32 → 5.77 s unchanged, 6.37 → 5.75 s after an edit | Shipped (#881) |
+| Load Supercov's reporters outside Vite's bundling of the Vitest config | ufo 1.568 → 1.548 s, 11 of 15 rounds faster; after an edit 1.60 → 1.57 s, 12 of 15 | Shipped (#882) |
+| Jest and Mocha records as columns, as Vitest's are | Express 3.90 → 3.78 s, commander on Jest 6.30 → 6.18 s; every round faster, decoded records the same | Shipped (#884) |
+| Who reads a measured file under Jest: raw frames before mapped ones, a prefix check before `path.relative` | commander on Jest 4.89 → 4.80 s unchanged, 4.88 → 4.75 s after an edit; 14 of 15 rounds faster in each | Shipped (#885) |
+| Where commander on Jest spends the rest (profile) | About 70 child processes a run at 62 ms each where plain takes 25 ms, which its tests wait for; Jest's own coverage does not measure them | Open |
+| #879, #881, #882 and #884 together, before and after, 9 rounds (plain, usual tool, before, after) | commander on Jest 3.66, 5.59, 7.66, 6.12 s; ufo 1.85, 2.11, 2.50, 2.46 s; commander on `node --test` 5.04, 6.44, 10.58, 10.53 s, no change: none of the four reaches what it spends | Measured |
+| Express on Mocha beside nyc (plain, nyc, Supercov) | 2.09, 2.54, 3.03 s unchanged; 2.10, 2.71, 3.05 s after an edit: Supercov is behind. Closed connections of earlier runs slowed the plain suite to 1.8–4.5 s until the kernel dropped them (`tcp_max_tw_buckets=0`) | Measured (#883) |
+| Preload without `fs.promises`, `perf_hooks` or `syncBuiltinESMExports` | ≈0 per process | Dropped |
 
 **Not tried, on purpose: send-but-don't-wait activation.** For element actions, this would wait only until the activation is sent on the page's CDP session, relying on Chrome to process that session in order. It saves about 2 ms per element action, about 3% of e2e test time. It depends on Playwright internals that change between versions, and a wrong ordering assumption would misattribute work. Revisit only if Playwright exposes a supported hook.
 
@@ -58,9 +69,15 @@ Where the time goes:
 | What each kind of probe costs bytes' hottest test (one removed at a time; plain 677 ms, measured 1,089) | statements 170 ms, function entries 119, conditions 57, assertions 53; with none it runs as fast as plain | Measured |
 | Room for an edit in a file's place from the first numbering on (#872) | after an edit that adds an `if`: bytes 2,761 → 2,411 ms (`cargo llvm-cov` 2,338), ripgrep 11,075 → 7,107 (8,866), semver and serde-json unchanged | Kept |
 | One call for probes with nothing run between them: an assertion and the next statement, a condition of plain names and the statement each outcome goes to, a statement and the first in the block it opens | after an edit: bytes 3,483 → 3,336 ms on a slower machine (`cargo llvm-cov` 2,711), semver and serde-json unchanged; reports identical | Kept |
+| The hottest test on its own, one test at a time (plain, `cargo llvm-cov`, Supercov) | Intel Xeon 6975P-C: 0.77, 1.38, 1.18 s. How far each tool is from plain depends on the processor: compare them only on one machine | Measured |
+| A probe's "seen" check written as inline assembly | the test about 220 ms faster on x86, and more than that lost compiling it | Dropped |
+| Probes the compiler knows cannot unwind (`extern "C"`) | after an edit, eight machines: bytes unchanged or up to 4% slower; semver, serde-json and ripgrep unchanged | Dropped |
+| A probe's "seen" byte compared in place, as a plain read of a static, with the call made only the first time | after an edit: bytes 1-12% slower on eight machines, ripgrep, semver and serde-json 4-8% slower: more to compile, and the test no faster | Dropped |
+| Probes called directly, not through the linker's table | bytes' hottest test 0-6% faster, nothing on the EPYC 7763; needs an unstable compiler flag | Dropped |
+| Which processors bytes is behind on (plain, `cargo llvm-cov`, Supercov; hottest test) | EPYC 9V45 0.78, 1.39, 1.14 s; Xeon 6975P-C 0.82, 1.42, 1.22; EPYC 9V74 1.02, 1.11, 1.42; EPYC 7763 1.36, 1.42, 1.90. Supercov adds 40-50% on all; `cargo llvm-cov` 5-9% on the last two | Measured |
 
 **Remaining on bytes:**
-- About 30% is one test running instrumented code in a hot loop.
+- About 30% is one test running instrumented code in a hot loop. Probes are about a fifth of its time. To profile a test binary outside a run, set `SUPERCOV_RUST_EVIDENCE_DIR`: without it every probe tries to open its record again, and the test looks three times slower than plain.
 - About 25% is compiling doctests and about 15% is linking them; plain `cargo test` does that work too.
 - Probes are already a few loads and compares.
 
@@ -80,9 +97,14 @@ Where the time goes:
 | Instrumenting Go sources beside the copy instead of after it | cobra 1,290 → 1,291 ms, gin 1,921 → 1,915 | Dropped |
 | What Go's compiler pays for the probes: cobra's package, then with its tests | plain 178 and 613 ms, measured 230 and 699, `go build -cover` 249 and 702; without condition wrappers 204 and 663, without `/*line*/` 223 and 688 | Measured |
 | The project's copy swapped in without syncing its directories | cobra on Actions, 40 rounds: with another process writing to the disk 1.243 → 1.060 s (`go test -cover` 0.847); on a quiet disk the same. With no sync at all, saving the run included, 0.854 s | Kept; saving the run still syncs |
+| Go: test files' instrumented code kept between runs, as source files' was (#877) | preparing the copy, two machines each, after an edit and with nothing changed: gin 45-56 → 20-26 ms and 44-53 → 21-25, cobra 30-36 → 21-26 and 28-32 → 12-13; a whole unchanged gin run 5% faster | Kept |
+| Go: unchanged source files read back beside the edited one being instrumented | with the row above, 1-2 ms on cobra after an edit, gin the same | Dropped |
 | Fixed evidence path, so Go's build cache reuses test packages (#362) | gin 3.5× → 1.84×, cobra 3.5× → 2.25×; test command 2.27 → 1.07 s | Kept |
+| Go's compiler told to grow its heap to 256 or 512 MB before collecting (`-d=gcstart`) | whole runs after an edit, two machines each: cobra 0.4-1.6% and 2.3% faster, gin 1.3% and 0.3-1.4%; up to 512 MB for each package compiling at once, and Go 1.23 has no such setting | Dropped |
+| `go vet` on the instrumented copy | off, it saves cobra 63 ms, and `go test -cover` 46: most of it is not Supercov's | Measured |
+| The same work: `go test -coverpkg=./...` | cobra after an edit, four machines, default `-coverprofile`, `-coverpkg=./...`, Supercov: 1.40, 1.51, 1.55 s; 1.56, 1.69, 1.72; 1.10, 1.20, 1.20; 1.38, 1.50, 1.50 | Measured |
 
-**Left:** about 0.3 s per run to copy and re-instrument the workspace.
+**Left:** on cobra, what Go's default leaves out. Its `doc` tests run code of the main package; `-coverprofile` compiles that package plain for them (145 ms) and does not record those lines. Supercov records them, so it compiles it measured (191 ms), and Go builds nothing of the main test binary until that is done. Beside that, about 0.1 s per run of Supercov's own work.
 
 ### Ruby
 

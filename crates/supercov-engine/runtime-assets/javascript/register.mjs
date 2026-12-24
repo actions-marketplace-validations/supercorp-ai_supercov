@@ -173,7 +173,18 @@ function installProjectSourceText() {
                     return workspace;
                 }
             })()])];
+    // Not through the module's own `relative`, which is patched below: every
+    // read of a measured file, one per module of each test file under Jest,
+    // looked the file up there as well.
+    const relativePath = path.relative;
+    const prefixes = sep === "/" ? roots.map((root) => root.endsWith("/") ? root : `${root}/`) : undefined;
     const local = (file) => {
+        // Absolute and with nothing to resolve: inside a root it starts with it.
+        if (prefixes && typeof file === "string" && file[0] === "/" && !/\/\.{0,2}(?:\/|$)/.test(file)) {
+            for (const prefix of prefixes)
+                if (file.startsWith(prefix))
+                    return file.slice(prefix.length);
+        }
         let absolute;
         try {
             absolute = resolve(file instanceof URL ? fileURLToPath(file) : file);
@@ -182,7 +193,7 @@ function installProjectSourceText() {
             return undefined;
         }
         for (const root of roots) {
-            const inside = relative(root, absolute);
+            const inside = relativePath(root, absolute);
             if (inside !== ".." && !inside.startsWith(`..${sep}`) && !isAbsolute(inside))
                 return inside.split(sep).join("/");
         }
@@ -197,8 +208,56 @@ function installProjectSourceText() {
     };
     const testFile = (file) => /(?:^|\/)(?:tests?|__tests__|specs?|e2e)\//.test(file) ||
         /[._-](?:test|spec)\.[cm]?[jt]sx?$/.test(file);
+    // Whether the first frame above `above` that is not Supercov's or Node's
+    // is an installed package's, by the frames as they ran. A process with
+    // source-map-support maps each frame of a stack it formats, which was
+    // most of what reading a file cost under Jest. A package's own code is no
+    // test, wherever a map says it was written. A directory a tool keeps in
+    // node_modules (`.cache`, `.vite-temp`) can hold a compiled test, and is
+    // left to the mapped frames.
+    const readByPackage = (above) => {
+        const holder = {};
+        const limit = Error.stackTraceLimit;
+        const prepare = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+        let sites;
+        try {
+            Error.stackTraceLimit = 8;
+            Error.prepareStackTrace = (_error, frames) => frames;
+            Error.captureStackTrace(holder, above);
+            sites = holder.stack;
+        }
+        catch {
+            return false;
+        }
+        finally {
+            Error.stackTraceLimit = limit;
+            if (prepare)
+                Object.defineProperty(Error, "prepareStackTrace", prepare);
+            else
+                delete Error.prepareStackTrace;
+        }
+        if (!Array.isArray(sites))
+            return false;
+        for (const site of sites) {
+            if (site.isEval())
+                return false;
+            const file = site.getFileName();
+            if (typeof file !== "string" || file.startsWith("node:"))
+                continue;
+            const segments = file.split(/[\\/]/);
+            const packages = segments.lastIndexOf("node_modules");
+            const own = segments.lastIndexOf(".supercov");
+            // Supercov's runtime is a package of the copy's `.supercov`.
+            if (own >= 0 && packages === own + 1)
+                continue;
+            return packages > own && !(segments[packages + 1] ?? ".").startsWith(".");
+        }
+        return false;
+    };
     // Whether the first project frame above `above` is a test file's.
     const readByTest = (above) => {
+        if (readByPackage(above))
+            return false;
         const holder = {};
         const limit = Error.stackTraceLimit;
         try {
@@ -924,6 +983,128 @@ else {
             else if (filename.endsWith("config.js") &&
                 /[\\/]next[\\/]dist[\\/]server[\\/]config\.js$/.test(filename)) {
                 content = append(content, `${widened}${unchecked}`);
+            }
+        }
+        return Reflect.apply(compile, this, [content, filename, ...rest]);
+    };
+}
+// Express's `res.sendFile` given a whole path refuses one with a name in it
+// that starts with a dot: `send`, which serves it, takes any for a hidden file
+// of the project's. The copy lies in `.supercov`, so every file sent this way
+// was a 404. A path in the copy is judged as the project's own, which is
+// refused still where the project itself holds, or lies in, such a directory.
+// This is appended to `send` as it is compiled.
+const sendAsProject = (() => {
+    const checkout = process.env.SUPERCOV_SOURCE_PROJECT_ROOT;
+    const copyRoot = process.env.SUPERCOV_PROJECT_ROOT;
+    if (!checkout || !copyRoot || checkout === copyRoot)
+        return "";
+    const names = (path) => path.replace(/[\\/]$/, "").split(sep);
+    const copies = [copyRoot];
+    try {
+        copies.push(realpathSync(copyRoot));
+    }
+    catch {
+        // As named.
+    }
+    return `
+;try { containsDotFile = ((dotted) => function containsDotFile(parts) {
+    const copies = ${JSON.stringify([...new Set(copies)].map(names))};
+    const copy = copies.find((copy) => copy.every((name, at) => name === parts[at]));
+    return dotted.call(this, copy ? [...${JSON.stringify(names(checkout))}, ...parts.slice(copy.length)] : parts);
+})(containsDotFile); } catch {}
+`.replace(/\n\s*/g, " ");
+})();
+const SEND = /[\\/]node_modules[\\/]send[\\/]index\.js$/;
+// Jest gives every test file a source-map-support of its own, and
+// `expect(...).toThrow` reads the error's stack: each test file that did
+// parsed the map of each measured file in it again, a fifth of the time a
+// measured run of Commander's suite took. A worker keeps what a map parses
+// to, out of the test files' own environments: held there, one test file's
+// would stay alive for the next. The parser is the library's own, and
+// `_parseMappings` is where it leaves its result.
+const KEPT_MAPPINGS = 2_000_000;
+const keptMappings = new Map();
+let keptLength = 0;
+function parsedMappings(library, mappings, sourceRoot) {
+    const key = `${sourceRoot ?? ""}\0${mappings}`;
+    let parsed = keptMappings.get(key);
+    if (parsed) {
+        // The least recently read goes first.
+        keptMappings.delete(key);
+    }
+    else {
+        const { BasicSourceMapConsumer } = Module.createRequire(library)(library);
+        parsed = Object.create(BasicSourceMapConsumer.prototype);
+        parsed._parseMappings(mappings, sourceRoot);
+        if (!Array.isArray(parsed.__generatedMappings) || !Array.isArray(parsed.__originalMappings))
+            throw new TypeError("a source-map library that keeps its mappings elsewhere");
+        keptLength += key.length;
+    }
+    keptMappings.set(key, parsed);
+    for (const oldest of keptMappings.keys()) {
+        if (keptLength <= KEPT_MAPPINGS || oldest === key)
+            break;
+        keptMappings.delete(oldest);
+        keptLength -= oldest.length;
+    }
+    return parsed;
+}
+const SOURCE_MAP_CONSUMER = /[\\/]node_modules[\\/]source-map[\\/]lib[\\/]source-map-consumer\.js$/;
+const keptParse = (library) => `
+;try { BasicSourceMapConsumer.prototype._parseMappings = ((parse, kept) => function SourceMapConsumer_parseMappings(mappings, sourceRoot) {
+    try {
+        const parsed = kept(${JSON.stringify(library)}, mappings, sourceRoot);
+        this.__generatedMappings = parsed.__generatedMappings;
+        this.__originalMappings = parsed.__originalMappings;
+    } catch {
+        parse.call(this, mappings, sourceRoot);
+    }
+})(BasicSourceMapConsumer.prototype._parseMappings, require("vm").runInThisContext("process.__SUPERCOV_PARSED_MAPPINGS__")); } catch {}
+`.replace(/\n\s*/g, " ");
+// Jest loads a test's modules itself: what its runtime reads of a file it
+// then compiles comes from `transformFile`, and from 30.4 from the `transform`
+// of a cache each runtime holds, of a class of no name outside it: that one is
+// met on the runtime's first module.
+function jestModule(filename, options, code) {
+    if (sendAsProject && SEND.test(filename))
+        return `${code}\n${sendAsProject}`;
+    // Jest's own, not one a test imports.
+    if (options?.isInternalModule && SOURCE_MAP_CONSUMER.test(filename))
+        return `${code}\n${keptParse(filename)}`;
+    return code;
+}
+const jestRuntime = `
+;try { ((runtime, read) => {
+    const reads = (reader, name) => {
+        const transform = reader[name];
+        reader[name] = function (filename, options) {
+            return read(filename, options, transform.call(this, filename, options));
+        };
+    };
+    if (typeof runtime.transformFile === "function")
+        return reads(runtime, "transformFile");
+    const loads = ["requireInternalModule", "requireModule", "unstable_importModule"].map((name) => [name, runtime[name]]);
+    for (const [name, load] of loads)
+        runtime[name] = function (...args) {
+            for (const [name, load] of loads)
+                runtime[name] = load;
+            if (this.transformCache)
+                reads(Object.getPrototypeOf(this.transformCache), "transform");
+            return load.apply(this, args);
+        };
+})((module.exports.default ?? module.exports).prototype, process.__SUPERCOV_JEST_MODULE__); } catch {}
+`.replace(/\n\s*/g, " ");
+{
+    const compile = Module.prototype._compile;
+    Module.prototype._compile = function _compile(content, filename, ...rest) {
+        if (typeof content === "string" && typeof filename === "string" && filename.endsWith("index.js")) {
+            if (sendAsProject && SEND.test(filename))
+                content = `${content}\n${sendAsProject}`;
+            else if (/[\\/]jest-runtime[\\/]build[\\/]index\.js$/.test(filename)) {
+                for (const [name, value] of [["__SUPERCOV_JEST_MODULE__", jestModule], ["__SUPERCOV_PARSED_MAPPINGS__", parsedMappings]])
+                    Object.defineProperty(process, name, { configurable: true, enumerable: false, writable: true, value });
+                content = `${content}\n${jestRuntime}`;
             }
         }
         return Reflect.apply(compile, this, [content, filename, ...rest]);
