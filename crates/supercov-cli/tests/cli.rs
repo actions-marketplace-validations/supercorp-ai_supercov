@@ -8234,6 +8234,248 @@ test("above", () => expect(clamp(11, 0, 10)).toBe(10));
     );
 }
 
+/// A library that registers its users' tests calls the runner from
+/// node_modules (a property-testing one: `prop("doubles", ...)`), and a
+/// project's helper from a file of its own. Those tests are the test file's
+/// that called them, wherever the call came from: recorded there, and run
+/// there against a mutant. node:test's were not recorded at all, a caught
+/// mutant was reported missed, and Bun's had no file for a mutant to run in.
+#[cfg(unix)]
+fn library_tests_project(label: &str, runner: &str) -> Project {
+    let project = Project::empty(label);
+    project.write(
+        "package.json",
+        r#"{ "name": "library-tests", "private": true, "type": "module" }"#,
+    );
+    project.write(".gitignore", ".supercov/\nnode_modules/\n");
+    let library = "node_modules/proplib";
+    project.write(
+        &format!("{library}/package.json"),
+        r#"{ "name": "proplib", "version": "1.0.0", "type": "module", "exports": { ".": { "require": "./index.cjs", "default": "./index.js" } } }"#,
+    );
+    let body = "const prop = (name, check) => test(name, () => { for (const n of [1, 2, 3]) check(n); });\nconst later = (name, check) => new Promise((done) => setTimeout(() => { prop(name, check); done(); }, 1));\n";
+    project.write(
+        &format!("{library}/index.js"),
+        &format!("import {{ test }} from \"{runner}\";\n{body}export {{ prop, later }};\n"),
+    );
+    project.write(
+        &format!("{library}/index.cjs"),
+        &format!(
+            "const {{ test }} = require(\"{runner}\");\n{body}module.exports = {{ prop, later }};\n"
+        ),
+    );
+    for name in ["direct", "required", "later", "helped"] {
+        project.write(
+            &format!("src/{name}.js"),
+            &format!("export const {name} = (n) => n + n;\n"),
+        );
+    }
+    let check =
+        |name: &str| format!("(n) => {{ if ({name}(n) !== 2 * n) throw new Error(\"{name}\"); }}");
+    project.write(
+        "test/direct.test.js",
+        &format!(
+            "import {{ prop }} from \"proplib\";\nimport {{ direct }} from \"../src/direct.js\";\nprop(\"direct doubles\", {});\n",
+            check("direct")
+        ),
+    );
+    project.write(
+        "test/required.test.cjs",
+        &format!(
+            "const {{ prop }} = require(\"proplib\");\nconst {{ required }} = require(\"../src/required.js\");\nprop(\"required doubles\", {});\n",
+            check("required")
+        ),
+    );
+    project.write(
+        "test/later.test.js",
+        &format!(
+            "import {{ later as register }} from \"proplib\";\nimport {{ later }} from \"../src/later.js\";\nawait register(\"later doubles\", {});\n",
+            check("later")
+        ),
+    );
+    project.write(
+        "support/define.js",
+        &format!("import {{ test }} from \"{runner}\";\nexport const define = (name, check) => {{\n  test(name, () => check(4));\n}};\n"),
+    );
+    project.write(
+        "test/helped.test.js",
+        &format!(
+            "import {{ define }} from \"../support/define.js\";\nimport {{ helped }} from \"../src/helped.js\";\ndefine(\"helped doubles\", {});\n",
+            check("helped")
+        ),
+    );
+    project.git(&["init", "-q"]);
+    project.commit("library tests");
+    project
+}
+
+#[cfg(unix)]
+fn library_tests_are_recorded_and_judged(project: &Project, command: &[&str]) {
+    // Bun 1.2.17 itself drops the tests of a second file that uses a library
+    // the first one loaded: Supercov has those Bun runs.
+    let native = std::process::Command::new(command[0])
+        .args(&command[1..])
+        .current_dir(&project.root)
+        .output()
+        .unwrap();
+    let native = format!(
+        "{}{}",
+        String::from_utf8_lossy(&native.stdout),
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let mut arguments = vec!["--"];
+    arguments.extend(command);
+    let ran = project.supercov(&arguments);
+    assert_eq!(ran.code(), 0, "{}{}", ran.stdout(), ran.stderr());
+    let mut judged = 0;
+    for (name, file) in [
+        ("direct doubles", "test/direct.test.js"),
+        ("required doubles", "test/required.test.cjs"),
+        ("later doubles", "test/later.test.js"),
+        ("helped doubles", "test/helped.test.js"),
+    ] {
+        if !native.contains(name) {
+            continue;
+        }
+        judged += 1;
+        let source = file
+            .replace("test/", "src/")
+            .replace(".test.cjs", ".js")
+            .replace(".test.js", ".js");
+        let line = project
+            .supercov(&["runs", "latest", "line", &format!("{source}:1")])
+            .succeeds();
+        contains_all(&line, &[name]);
+    }
+    let pass = project.supercov(&["runs", "latest", "mutants", "test", "--json"]);
+    let said = pass.stderr();
+    let reply = pass.json();
+    assert_eq!(pass.code(), 0, "{reply}\n{said}");
+    for left in ["error", "survived"] {
+        assert_eq!(reply["summary"][left], 0, "{left}: {reply}\n{said}");
+    }
+    assert!(
+        judged >= 2 && reply["summary"]["killed"].as_u64() >= Some(judged),
+        "{reply}\n{said}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn tests_a_library_registers_with_node_test_are_recorded_and_judged() {
+    let project = library_tests_project("library node tests", "node:test");
+    library_tests_are_recorded_and_judged(&project, &["node", "--test"]);
+}
+
+/// A library registers a Playwright suite's tests, and says where its specs
+/// are from the config the command names, as playwright-bdd does.
+#[cfg(unix)]
+#[test]
+fn playwright_tests_a_library_registers_are_recorded_and_judged() {
+    let project = Project::empty("library playwright tests");
+    project.write(
+        "package.json",
+        r#"{ "name": "library-specs", "private": true, "type": "module" }"#,
+    );
+    project.write(".gitignore", ".supercov/\nnode_modules/\n");
+    let library = "node_modules/proplib";
+    project.write(
+        &format!("{library}/package.json"),
+        r#"{ "name": "proplib", "version": "1.0.0", "type": "module", "exports": { ".": { "require": "./index.cjs", "default": "./index.js" }, "./config": "./config.js" } }"#,
+    );
+    let body = "const prop = (name, check) => test(name, () => { for (const n of [1, 2, 3]) check(n); });\n";
+    project.write(
+        &format!("{library}/index.js"),
+        &format!("import {{ test }} from \"@playwright/test\";\n{body}export {{ prop }};\n"),
+    );
+    project.write(
+        &format!("{library}/index.cjs"),
+        &format!(
+            "const {{ test }} = require(\"@playwright/test\");\n{body}module.exports = {{ prop }};\n"
+        ),
+    );
+    project.write(
+        &format!("{library}/config.js"),
+        "import { dirname, join, resolve } from \"node:path\";\nconst at = process.argv.indexOf(\"--config\");\nexport const specs = join(at < 0 ? process.cwd() : dirname(resolve(process.argv[at + 1])), \"specs\");\n",
+    );
+    let modules = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../node_modules")
+        .canonicalize()
+        .unwrap();
+    for name in [".bin", "@playwright", "playwright", "playwright-core"] {
+        std::os::unix::fs::symlink(
+            modules.join(name),
+            project.root.join("node_modules").join(name),
+        )
+        .unwrap();
+    }
+    project.write(
+        "playwright.config.js",
+        "import { specs } from \"proplib/config\";\nexport default { testDir: specs, reporter: \"line\" };\n",
+    );
+    for (name, extension, import) in [
+        (
+            "module",
+            "js",
+            "import { prop } from \"proplib\";\nimport { module } from \"../src/module.js\";",
+        ),
+        (
+            "required",
+            "cjs",
+            "const { prop } = require(\"proplib\");\nconst { required } = require(\"../src/required.cjs\");",
+        ),
+    ] {
+        let export = if extension == "js" {
+            format!("export const {name} = (n) => n + n;\n")
+        } else {
+            format!("exports.{name} = (n) => n + n;\n")
+        };
+        project.write(&format!("src/{name}.{extension}"), &export);
+        project.write(
+            &format!("specs/{name}.spec.{extension}"),
+            &format!("{import}\nprop(\"{name} doubles\", (n) => {{ if ({name}(n) !== 2 * n) throw new Error(\"{name}\"); }});\n"),
+        );
+    }
+    project.git(&["init", "-q"]);
+    project.commit("library specs");
+    let run = project
+        .supercov(&["--", "npx", "playwright", "test"])
+        .succeeds();
+    assert!(run.contains("2 passed"), "{run}");
+    for (name, source) in [
+        ("module", "src/module.js:1"),
+        ("required", "src/required.cjs:1"),
+    ] {
+        let line = project
+            .supercov(&["runs", "latest", "line", source])
+            .succeeds();
+        contains_all(
+            &line,
+            &[&format!("{name}.spec."), &format!("{name} doubles [")],
+        );
+    }
+    let pass = project.supercov(&["runs", "latest", "mutants", "test", "--json"]);
+    let said = pass.stderr();
+    let reply = pass.json();
+    assert_eq!(pass.code(), 0, "{reply}\n{said}");
+    assert_eq!(reply["summary"]["error"], 0, "{reply}\n{said}");
+    assert!(
+        reply["summary"]["killed"].as_u64() >= Some(2),
+        "{reply}\n{said}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bun_tests_a_library_registers_are_recorded_and_judged() {
+    if !bun_is_available() {
+        eprintln!("skipping: no Bun found");
+        return;
+    }
+    let project = library_tests_project("library bun tests", "bun:test");
+    library_tests_are_recorded_and_judged(&project, &["bun", "test"]);
+}
+
 #[cfg(unix)]
 #[test]
 fn bun_concurrent_async_tests_keep_exact_coverage_and_complete_all_metrics() {
@@ -8288,6 +8530,45 @@ describe('bounds', () => {
     );
     assert!(!line.contains("bounds > below ["), "{line}");
     assert!(!line.contains("bounds > nan ["), "{line}");
+}
+
+/// Bun calls no async hook, so what a test had set at its start was gone once
+/// it awaited: a line several tests reach then was the first one's alone.
+#[cfg(unix)]
+#[test]
+fn bun_tests_that_reach_a_line_after_an_await_are_each_credited() {
+    if !bun_is_available() {
+        return;
+    }
+    let project = bun_project("bun after an await", false);
+    project.write(
+        "src/clamp.test.ts",
+        r#"import { test } from 'bun:test';
+import { clamp } from './clamp';
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const check = (value, wanted) => { if (clamp(value, 0, 10) !== wanted) throw new Error(String(value)); };
+test('awaits a timer', async () => { await pause(2); check(4, 4); });
+test('awaits another', async () => { await pause(2); check(5, 5); });
+test('awaits nothing', async () => { await 0; check(6, 6); });
+test('does not wait', () => { check(7, 7); });
+"#,
+    );
+    project.commit("tests that wait");
+    let ran = project.supercov(&["--", "bun", "test"]);
+    assert_eq!(ran.code(), 0, "{}{}", ran.stdout(), ran.stderr());
+    assert!(!ran.stderr().contains("createHook"), "{}", ran.stderr());
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/clamp.ts:3"])
+        .succeeds();
+    contains_all(
+        &line,
+        &[
+            "awaits a timer [",
+            "awaits another [",
+            "awaits nothing [",
+            "does not wait [",
+        ],
+    );
 }
 
 #[cfg(unix)]
@@ -15915,6 +16196,66 @@ fn a_go_run_links_and_vets_again_only_what_changed() {
         assert_eq!(found.code(), 1);
         let said = format!("{}{}", found.stdout(), found.stderr());
         assert!(said.contains("Logf format %d"), "{said}");
+    }
+}
+
+/// A Go file keeps its probes' numbers: an edit that adds some leaves every
+/// other file of the copy as it was, for Go to build no other package again,
+/// and the run answers as one that kept nothing.
+#[test]
+fn a_go_edit_renumbers_its_own_file_alone() {
+    let Some(go) = go() else {
+        eprintln!("skipping: no Go toolchain found");
+        return;
+    };
+    let project = Project::empty("go-kept-files");
+    project.write("go.mod", "module kept\n\ngo 1.22\n");
+    let source = |package: &str, more: &str| {
+        format!(
+            "package {package}\n\nfunc Sign(n int) int {{\n\tif n < 0 && n > -9 {{\n\t\treturn -1\n\t}}\n{more}\treturn 1\n}}\n"
+        )
+    };
+    let more =
+        "\tif n > 5 && n < 9 {\n\t\treturn 2\n\t}\n\tif n > 90 || n == 50 {\n\t\treturn 3\n\t}\n";
+    for package in ["a", "b"] {
+        project.write(&format!("{package}/s.go"), &source(package, ""));
+        project.write(
+            &format!("{package}/s_test.go"),
+            &format!(
+                "package {package}\n\nimport \"testing\"\n\nfunc TestSign(t *testing.T) {{\n\tif Sign(7) == 0 || Sign(-3) != -1 || Sign(50) == 0 {{\n\t\tt.Fatal(\"sign\")\n\t}}\n}}\n"
+            ),
+        );
+    }
+    let run = || project.supercov(&["--", go, "test", "./..."]).succeeds();
+    let copied = || {
+        walkdir(&project.root.join(".supercov/workspaces"))
+            .into_iter()
+            .find(|path| path.ends_with("b/s.go"))
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .expect("the run's copy")
+    };
+    // All it says but the lines that name the run.
+    let answers = || {
+        ["a/s.go", "b/s.go"].map(|file| {
+            project
+                .supercov(&["runs", "latest", "file", file])
+                .stdout()
+                .lines()
+                .filter(|line| !line.contains("Inspect: "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+    };
+    run();
+    for text in [source("a", more), source("a", "")] {
+        let before = copied();
+        project.write("a/s.go", &text);
+        run();
+        assert_eq!(copied(), before);
+        let kept = answers();
+        std::fs::remove_file(project.root.join(".supercov/cache/go-files")).unwrap();
+        run();
+        assert_eq!(answers(), kept);
     }
 }
 

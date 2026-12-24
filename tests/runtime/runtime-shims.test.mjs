@@ -11,8 +11,8 @@ import {
   decodeCoverageScope,
   encodeCoverageScope,
 } from "../../runtime/javascript/transport.mjs";
-import { inferTestProvenance, testTags } from "../../runtime/javascript/provenance.mjs";
-import { callerLocation } from "../../runtime/javascript/runnerEvidence.mjs";
+import { inferTestProvenance, specFile, testTags } from "../../runtime/javascript/provenance.mjs";
+import { callerLocation, registrationLocation } from "../../runtime/javascript/runnerEvidence.mjs";
 import {
   discoverWorkspaceMapping,
   guestCoverageEnvironment,
@@ -20,6 +20,58 @@ import {
   wrapCapabilityObject,
   wrapImportedCapability,
 } from "../../runtime/javascript/launchSupervisor.mjs";
+
+test("a test is in the file that led to it, past a library, a helper and the module loader", () => {
+  const original = Error.prepareStackTrace;
+  const limit = Error.stackTraceLimit;
+  const context = process.env.NODE_TEST_CONTEXT;
+  const at = (...frames) => {
+    Error.prepareStackTrace = () => ["Error", ...frames.map(frame => `    at ${frame}`)].join("\n");
+    try { return registrationLocation(); }
+    finally { Error.prepareStackTrace = original; }
+  };
+  const library = "prop (/app/node_modules/proplib/index.js:2:3)";
+  const caller = { file: "/app/node_modules/proplib/index.js", line: 2, column: 3 };
+  try {
+    // The test file itself: the first of its frames, whoever loaded it.
+    const direct = at("/app/test/a.js:4:1", "/app/test/a.js:9:1", "Module._compile (node:internal/modules/cjs/loader:1:2)", "/app/test/index.js:1:1");
+    assert.deepEqual(direct.test, { file: "/app/test/a.js", line: 4, column: 1 });
+    assert.deepEqual(direct.caller, direct.test);
+    assert.deepEqual(at(library, "file:///app/test/a.js:4:1", "ModuleJob.run (node:internal/modules/esm/module_job:1:2)"),
+      { caller, test: { file: "file:///app/test/a.js", line: 4, column: 1 } });
+    assert.deepEqual(at("define (/app/support/define.js:3:5)", "/app/test/a.js:4:1").test, { file: "/app/test/a.js", line: 4, column: 1 });
+    // Supercov's own frames are no one's, and a URL that names no file none.
+    const own = `wrapped (${resolve(import.meta.dirname, "../../runtime/javascript/nodeTest.mjs")}:3:5)`;
+    assert.deepEqual(at(own, "/app/test/a.js:4:1").test.file, "/app/test/a.js");
+    assert.deepEqual(at("file:///app%2Ftest/a.js:4:1", "/app/test/b.js:5:1").test.file, "/app/test/b.js");
+    // Nothing of the project's on the stack: the file the process runs, where
+    // node --test started it for one, and else what called.
+    process.env.NODE_TEST_CONTEXT = "child-v8";
+    assert.deepEqual(at(library), { caller, test: { file: process.argv[1] } });
+    assert.deepEqual(at(), { caller: {}, test: { file: process.argv[1] } });
+    process.env.NODE_TEST_CONTEXT = "";
+    assert.deepEqual(at(library), { caller, test: caller });
+    // The author's limit is as it was, one that keeps no frame included.
+    Error.stackTraceLimit = 0;
+    assert.deepEqual(registrationLocation(), { caller: {}, test: {} });
+    assert.equal(Error.stackTraceLimit, 0);
+    Error.prepareStackTrace = () => { throw new Error("formatter"); };
+    Error.stackTraceLimit = 5;
+    assert.deepEqual(registrationLocation(), { caller: {}, test: {} });
+    assert.equal(Error.stackTraceLimit, 5);
+  } finally {
+    Error.prepareStackTrace = original;
+    Error.stackTraceLimit = limit;
+    if (context === undefined) delete process.env.NODE_TEST_CONTEXT;
+    else process.env.NODE_TEST_CONTEXT = context;
+  }
+});
+
+test("a Playwright test is in the spec the runner loaded, not where test() was called", () => {
+  assert.equal(specFile({ _requireFile: "/app/a.spec.ts", location: { file: "/app/node_modules/lib/index.js" } }), "/app/a.spec.ts");
+  assert.equal(specFile({ _requireFile: "", file: "/app/b.spec.ts" }), "/app/b.spec.ts");
+  assert.equal(specFile({ location: { file: "/app/c.spec.ts" } }), "/app/c.spec.ts");
+});
 
 test("test registration parses whole paths and never substitutes a deeper stack frame", () => {
   const original = Error.prepareStackTrace;
@@ -1532,6 +1584,71 @@ test("without an async hook a probe's epoch is NaN, so each request works out it
   assert.equal(slowPaths, 4);
   assert.equal(hits, 1);
 });
+
+// Bun makes async hooks it never calls: the epoch is worked out where it is
+// read, from the context there, so a point several tests reach after an
+// `await` is each one's.
+for (const host of ["Bun", "a host whose hooks are never called"]) {
+  test(`${host}: a probe after an await is its own test's`, () => {
+    const runtimeUrl = new URL("../../runtime/javascript/runtime.mjs", import.meta.url).href;
+    const script = `
+      const real = process.getBuiltinModule;
+      const { AsyncLocalStorage, AsyncResource } = real("node:async_hooks");
+      let made = 0;
+      process.getBuiltinModule = (name) => name === "node:async_hooks"
+        ? { AsyncLocalStorage, AsyncResource, createHook: () => { made += 1; return { enable() {} }; } }
+        : real(name);
+      if (${host === "Bun"}) Object.defineProperty(process.versions, "bun", { value: "1.4.4" });
+      const runtime = await import(${JSON.stringify(runtimeUrl)});
+      const file = runtime.registerProbeV2({
+        file: "src/late.js", key: "late", points: 1, decisionWidths: [], pointAliases: [], decisionAliases: [],
+      });
+      const scope = (testId) => ({ version: 1, runId: "run", workerId: "w", testId, testKey: testId, retry: 0, attemptId: testId + "-0" });
+      const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+      const seen = {};
+      const reach = (where) => {
+        const before = file.hitEpochs[0] === file.clock.e;
+        before || file.hit(0);
+        (seen[where] ??= []).push(before, file.hitEpochs[0] === file.clock.e);
+      };
+      reach("outside");
+      const one = (name, ms) => runtime.withCoverageCarrier({ scope: scope(name) }, async () => {
+        await pause(ms);
+        reach(name);
+        await pause(ms);
+        reach(name);
+      });
+      await one("alone", 1);
+      await one("next", 1);
+      await Promise.all([one("overlapping", 2), one("other", 3)]);
+      // A new epoch for everything is one for the context at hand too.
+      await runtime.withCoverageCarrier({ scope: scope("reset") }, async () => {
+        await pause(1);
+        reach("before");
+        const state = globalThis.__SUPERCOV_MCDC_STATES__.values().next().value;
+        state.probeV2NextEpoch = 4294967294;
+        runtime.resetCoverage("past the wrap");
+        await pause(1);
+        reach("after");
+      });
+      console.log(JSON.stringify({ seen, made, fast: file.clock.fast }));
+    `;
+    const ran = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000 });
+    assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+    const { seen, made, fast } = JSON.parse(ran.stdout.trim().split("\n").at(-1));
+    assert.equal(fast, true);
+    // Bun writes a warning for each hook made.
+    assert.equal(made, host === "Bun" ? 0 : 1);
+    assert.deepEqual(seen.outside, [false, true]);
+    for (const name of ["alone", "next"])
+      assert.deepEqual(seen[name], [false, true, true, true], name);
+    // Two that take turns each record it again: the last epoch is all a point keeps.
+    for (const name of ["overlapping", "other"])
+      assert.deepEqual(seen[name].slice(0, 2), [false, true], name);
+    assert.deepEqual(seen.before, [false, true]);
+    assert.deepEqual(seen.after, [false, true]);
+  });
+}
 
 // Vitest evaluates a module again for every test file, and each evaluation
 // registers its file anew. The runtime keeps no evaluation alive once no
