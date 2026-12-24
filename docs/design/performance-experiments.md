@@ -50,6 +50,8 @@ Where the time goes:
 | #879, #881, #882 and #884 together, before and after, 9 rounds (plain, usual tool, before, after) | commander on Jest 3.66, 5.59, 7.66, 6.12 s; ufo 1.85, 2.11, 2.50, 2.46 s; commander on `node --test` 5.04, 6.44, 10.58, 10.53 s, no change: none of the four reaches what it spends | Measured |
 | Express on Mocha beside nyc (plain, nyc, Supercov) | 2.09, 2.54, 3.03 s unchanged; 2.10, 2.71, 3.05 s after an edit: Supercov is behind. Closed connections of earlier runs slowed the plain suite to 1.8–4.5 s until the kernel dropped them (`tcp_max_tw_buckets=0`) | Measured (#883) |
 | Preload without `fs.promises`, `perf_hooks` or `syncBuiltinESMExports` | ≈0 per process | Dropped |
+| A measured ES module's source map in a file, not in its text (Node walks the text a character at a time to count its lines) | One process 4.5 → 2.3 ms in that step on a Mac; on Linux, 15 rounds: commander on `node --test` 6.85 → 6.82 s, commander on Jest 6.97 → 6.96 s, Express 2.50 → 2.52 s, ufo 1.60 → 1.61 s | Dropped |
+| Where commander on `node --test` spends the rest (Linux profile, 8 rounds) | CPU 14.4 s plain, 17.8 s Node's own coverage, 31.0 s Supercov: 93 ms more in each of 177 processes. The largest single part is running the tests with their hits recorded and attributed; Node's crypto modules are 3.4 ms, the rest is spread in parts of 1 to 5 ms | Open: no one change closes it |
 
 **Not tried, on purpose: send-but-don't-wait activation.** For element actions, this would wait only until the activation is sent on the page's CDP session, relying on Chrome to process that session in order. It saves about 2 ms per element action, about 3% of e2e test time. It depends on Playwright internals that change between versions, and a wrong ordering assumption would misattribute work. Revisit only if Playwright exposes a supported hook.
 
@@ -174,6 +176,13 @@ On small suites (jinja, cobra, rack) this fixed cost is what keeps Go, Python an
 | Resident AVA host (#376) | dot-prop 185 → 116 s, all verdicts matched | Kept |
 | Order a mutant's test files by kill history per (test file, source file) | Upper bound: ufo copies before the kill 728 → 154 | In progress (`perf/js-strong-kill-order`) |
 | Rerun a timed-out Jest or Mocha job as a command | Could move the timeout boundary | Removed; only the new hosts do this |
+| A Vitest worker finds Vitest's modules where the first one did (#894) | Six rounds each on one machine: ufo 103 → 81 s, cookie-es 50.7 → 38.6 s, pathe (with `_glob.ts`) 142 → 126 s, defu 9.1 → 7.3 s. No verdict changed | Kept |
+| A constant's mutants run the tests that use it, and a test that never reached a mutant's own statement is no candidate (#893) | ufo 99.6 → 88.3 s, cookie-es 42.4 → 40.1 s, pathe even. No verdict changed | Kept |
+| The same, with a test that ran only the mutant's function left out of its file's copy too | cookie-es ran half the tests and took as long: 137 second copies to confirm kills, not 86 | Dropped |
+| Node's compile cache for workers started ahead, on top of both | cookie-es 30.77 → 30.79 s, pathe 162.6 → 162.2 s, ufo 68.9 → 69.2 s | Dropped |
+| V8 heap flags, single-threaded GC and `--max-lazy` for a worker's start | Nothing measurable (locally) | Dropped |
+| Confirm kills by a mutant's whole list of tests, so that mutants share them | ufo 158 → 124 second copies, but more of them on cookie-es and scule (counted, not timed) | Not done |
+| A file's cheap earlier tests in each copy, so that kills need no confirmation | Loses kills StrykerJS counts (`strong-mutation.md`, Baselines) | Not done |
 
 **Next:** the Playwright e2e strong pass, which is the most expensive per mutant. The Rallly benchmark splits time into attempts, baselines, controls, gaps and new workers.
 
