@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 
@@ -53,7 +54,7 @@ function project(t) {
   return { copy, authored };
 }
 
-const run = (copy, args, env = {}) => spawnSync(process.execPath, [`--import=${resolve(copy, ".supercov/node_modules/register.mjs")}`, ...args], {
+const run = (copy, args, env = {}) => spawnSync(process.execPath, [`--import=${pathToFileURL(resolve(copy, ".supercov/node_modules/register.mjs")).href}`, ...args], {
   cwd: copy, encoding: "utf8", timeout: 15000, env: { ...process.env, ...env },
 });
 
@@ -72,6 +73,29 @@ test("a test file reads a measured file as written; servers, helpers and tools r
   assert.match(seen.bundled, /instrumented/);
   // The file's text run in a sandbox runs as the copy, with the runtime.
   assert.equal(seen.sandboxed, "instrumented");
+});
+
+// Node's module loader reads what a test requires a few frames below the test:
+// taken for the test's own read, the file ran as its author wrote it and
+// nothing of it was measured.
+test("what a test file requires or imports is the copy", t => {
+  const { copy } = project(t);
+  const written = { "src/value.cjs": "module.exports = 'WHICH';\n", "src/value.mjs": "export default 'WHICH';\n" };
+  for (const [file, text] of Object.entries(written)) {
+    writeFileSync(resolve(copy, file), text.replace("WHICH", "instrumented"));
+    mkdirSync(resolve(copy, ".supercov/node_modules/.authored/src"), { recursive: true });
+    writeFileSync(resolve(copy, ".supercov/node_modules/.authored", file), text.replace("WHICH", "authored"));
+  }
+  writeFileSync(resolve(copy, ".supercov/node_modules/authored-sources.json"), JSON.stringify(Object.keys(written)));
+  writeFileSync(resolve(copy, "test/load.cjs"), `
+    const { readFileSync } = require("node:fs");
+    const required = require("../src/value.cjs");
+    const text = readFileSync(require.resolve("../src/value.cjs"), "utf8");
+    import("../src/value.mjs").then((module) => process.stdout.write(JSON.stringify({ required, text, imported: module.default })));
+  `);
+  const result = run(copy, ["test/load.cjs"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), { required: "instrumented", text: "module.exports = 'authored';\n", imported: "instrumented" });
 });
 
 test("a syntax check of a file with an inline map passes with source maps on", t => {
@@ -139,14 +163,14 @@ test("a package's read maps no stack, and a test compiled into node_modules is k
   // What a tool compiled test/read.cjs to, mapped back to it as source-map-support does.
   writeFileSync(resolve(copy, "node_modules/.cache/tool/out.cjs"), "const fs = require('node:fs');\nmodule.exports = (file) => fs.readFileSync(file, 'utf8');\n");
   writeFileSync(resolve(copy, "count.cjs"), `
-    const { resolve } = require("node:path");
+    const { join, resolve } = require("node:path");
     const file = resolve(__dirname, "assets/widget.js");
     const bundler = require("./node_modules/bundler/index.cjs");
     const compiled = require("./node_modules/.cache/tool/out.cjs");
     let formatted = 0;
     const mapped = (error, frames) => {
       formatted += 1;
-      return [error, ...frames.map((frame) => "    at " + String(frame).replace("node_modules/.cache/tool/out.cjs", "test/read.cjs"))].join("\\n");
+      return [error, ...frames.map((frame) => "    at " + String(frame).replace(join("node_modules/.cache/tool/out.cjs"), join("test/read.cjs")))].join("\\n");
     };
     Error.prepareStackTrace = mapped;
     const read = (reader, path) => { formatted = 0; const text = reader(path); return { text, formatted }; };
