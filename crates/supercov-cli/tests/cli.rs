@@ -8999,6 +8999,48 @@ fn passes_plainly(project: &Project, command: &[&str]) {
     );
 }
 
+/// A commit hands its hooks the index it is made of, and in a linked checkout
+/// the repository too. Supercov made its copy's repository in them: a
+/// `git commit -a` whose hook ran Supercov held no changes, and git then hid
+/// every edit of a measured file.
+#[cfg(unix)]
+#[test]
+fn a_commit_whose_hook_runs_supercov_holds_its_changes() {
+    let project = Project::cart("commit-hook");
+    project.write(".gitignore", ".supercov\nlinked\n");
+    project.commit("ignore what a run keeps");
+    let supercov = project.supercov_command(&[]);
+    project.write_script(
+        ".git/hooks/pre-commit",
+        &format!(
+            "#!/bin/sh\nexec '{}' -- node --test\n",
+            supercov.get_program().display()
+        ),
+    );
+    project.git(&["worktree", "add", "-q", "linked"]);
+    let linked = Project {
+        root: project.root.join("linked"),
+    };
+    for checkout in [&project, &linked] {
+        let source = checkout.read("src/cart.js");
+        checkout.write("src/cart.js", &format!("{source}// edited\n"));
+        checkout.git(&["commit", "-qam", "edited"]);
+        assert!(checkout.latest().starts_with("run_"), "the hook measured");
+        assert_eq!(
+            checkout.git(&["show", "--format=%s", "--name-only"]),
+            "edited\n\nsrc/cart.js\n"
+        );
+        let index = checkout.git(&["ls-files", "-v"]);
+        assert!(index.lines().all(|file| file.starts_with("H ")), "{index}");
+    }
+    assert!(
+        !project
+            .root
+            .join(".git/worktrees/linked/FETCH_HEAD")
+            .exists()
+    );
+}
+
 /// What the test files below share: where it runs.
 #[cfg(unix)]
 const RUNTIME_PROBE: &str =
@@ -9285,11 +9327,52 @@ fn a_second_run_restores_the_browser_runtime_the_bundled_modules_import() {
     assert!(file.contains("Lines not executed              0"), "{file}");
 }
 
-/// The normal record is self-contained. A durable run keeps its separate
-/// attempt journal, with the same observations and transport counts.
+/// The logs of what a run's processes reached, each with the file it is in: a
+/// test's own in its result, those of the processes it started in a journal.
+fn server_logs(project: &Project, run: &str) -> Vec<(String, serde_json::Value)> {
+    let archive = project
+        .root
+        .join(".supercov/runs")
+        .join(run)
+        .join("evidence.raw.gz");
+    supercov_engine::evidence_archive::read_archive(&archive)
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.path.ends_with(".jsonl"))
+        .flat_map(|entry| {
+            let lines = entry.contents.split(|byte| *byte == b'\n');
+            lines
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_slice::<serde_json::Value>(line).unwrap())
+                .filter_map(|mut line| {
+                    let result = line.get_mut("server").map(serde_json::Value::take);
+                    // A test that reached nothing has an empty list.
+                    let log = result.unwrap_or(line).get_mut("log")?.take();
+                    Some((entry.path.clone(), log))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// How many times each type of probe is in a log's numbers.
+fn logged_types(log: &serde_json::Value) -> std::collections::BTreeMap<String, usize> {
+    let mut types = std::collections::BTreeMap::new();
+    for id in log["ids"].as_array().unwrap() {
+        let id = id.as_u64().unwrap() as usize;
+        let own = &log["probes"][id / 4]["type"];
+        let named = ["hit", "logical", "decision"].get(id % 4).copied();
+        let kind = named.unwrap_or_else(|| own.as_str().unwrap());
+        *types.entry(kind.to_owned()).or_default() += 1;
+    }
+    types
+}
+
+/// A result holds what its test reached in its own process, and a journal
+/// what the processes the test started did. The run counts each once, whether
+/// or not a test's evidence is to be on disk before the next one.
 #[test]
-fn node_test_stores_local_events_once_and_keeps_durable_journals() {
-    use supercov_engine::evidence_archive::read_archive;
+fn node_test_keeps_local_events_in_the_result_and_a_childs_in_a_journal() {
     let project = Project::empty("node-local-events");
     project.write("package.json", r#"{"type":"module"}"#);
     project.write(
@@ -9297,14 +9380,27 @@ fn node_test_stores_local_events_once_and_keeps_durable_journals() {
         "export function sign(n) {\n  if (n > 0) return 1;\n  return 0;\n}\n",
     );
     project.write(
+        "src/twice.js",
+        "export function twice(n) {\n  return n * 2;\n}\n",
+    );
+    // Outside `test/`, where it would be a test file of its own.
+    project.write(
+        "child.mjs",
+        "import { twice } from './src/twice.js';\nconsole.log(twice(2));\n",
+    );
+    project.write(
         "test/sign.test.js",
         r#"import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { sign } from '../src/value.js';
 test('positive', t => {
   t.after(() => assert.equal(sign(0), 0));
   assert.equal(sign(2) + sign(3), 2);
   assert.equal(sign(4), 1);
+});
+test('child', () => {
+  assert.equal(`${execFileSync(process.execPath, ['child.mjs'])}`, '4\n');
 });
 "#,
     );
@@ -9317,54 +9413,40 @@ test('positive', t => {
             )
             .succeeds();
         let summary = project.supercov(&["runs", "latest", "--json"]).json();
-        let run = project.supercov(&["runs", "--json"]).json();
-        let id = run["data"]["runs"][0]["id"].as_str().unwrap();
-        let entries = read_archive(
-            &project
-                .root
-                .join(".supercov/runs")
-                .join(id)
-                .join("evidence.raw.gz"),
-        )
-        .unwrap();
-        let result = entries
-            .iter()
-            .find(|entry| entry.path.ends_with(".mcdc.jsonl"))
-            .unwrap();
-        let record: serde_json::Value = serde_json::from_slice(&result.contents).unwrap();
-        // The normal record holds its events as tables, a durable one as
-        // the journal's records.
-        let events = if durable == "1" {
-            let server = record["server"].as_array().unwrap();
-            assert_eq!(server[0]["scope"], record["scope"]);
-            assert!(server[1..].iter().all(|event| event["scope"] == "previous"));
-            server.len() - 1
-        } else {
-            assert_eq!(record["server"]["scope"], record["scope"]);
-            let blocks = record["server"]["blocks"].as_array().unwrap();
-            assert_eq!(blocks.len(), 1);
-            let rows = blocks[0]["rows"].as_array().unwrap();
-            rows.iter()
-                .map(|row| row[2].as_array().unwrap().len())
-                .sum()
+        let id = &project.latest();
+        let logs = server_logs(&project, id);
+        let events = |journal: bool| {
+            logs.iter()
+                .filter(|(file, _)| file.starts_with("server/attempts/") == journal)
+                .flat_map(|(_, log)| logged_types(log))
+                .fold(
+                    std::collections::BTreeMap::<_, usize>::new(),
+                    |mut all, (kind, count)| {
+                        *all.entry(kind).or_default() += count;
+                        all
+                    },
+                )
         };
-        assert!(events > 1);
-        let file = format!(
-            "server/attempts/{}.jsonl",
-            record["scope"]["attemptId"].as_str().unwrap()
-        );
+        let (local, childs) = (events(false), events(true));
+        assert!(local["hit"] > 1 && local["decision"] > 1, "{local:?}");
+        assert!(childs["hit"] > 0, "{childs:?}");
         assert_eq!(
-            entries.iter().any(|entry| entry.path == file),
-            durable == "1"
+            summary["data"]["transport"]["scopedServerRecords"],
+            local.values().chain(childs.values()).sum::<usize>()
         );
-        assert_eq!(summary["data"]["transport"]["scopedServerRecords"], events);
         // The two positive assertions hit the same statement. Both of
         // their phases count, including when a probe repeats in the first.
-        let line = project
-            .supercov(&["runs", id, "line", "src/value.js:2", "--json"])
-            .json();
-        assert_eq!(line["data"]["totalTests"], 1, "{line}");
-        assert_eq!(line["data"]["totalPhases"], 3, "{line}");
+        let line = |place: &str| {
+            let line = project
+                .supercov(&["runs", id, "line", place, "--json"])
+                .json();
+            (
+                line["data"]["totalTests"].clone(),
+                line["data"]["totalPhases"].clone(),
+            )
+        };
+        assert_eq!(line("src/value.js:2"), (1.into(), 3.into()));
+        assert_eq!(line("src/twice.js:2").0, 1);
         let vectors = project
             .supercov(&["runs", id, "decision", "src/value.js:2", "--json"])
             .json();
@@ -9372,21 +9454,21 @@ test('positive', t => {
         assert_eq!(decision["vectors"].as_array().unwrap().len(), 2);
         (
             summary["data"]["coverage"].clone(),
-            events,
+            local,
+            childs,
             decision["conditions"].clone(),
         )
     };
     assert_eq!(measure("0"), measure("1"));
 }
 
-/// One test can have more observations than fit in a single event block.
-/// Every occurrence still names its own assertion after the run is read.
+/// One test can have more observations than are written to its result at
+/// once. Every occurrence still names its own assertion after the run is read.
 #[test]
 fn node_test_reopens_a_large_local_attempt_with_all_its_phases() {
-    use supercov_engine::evidence_archive::read_archive;
     let project = Project::empty("node-many-phases");
     project.write("package.json", r#"{"type":"module"}"#);
-    // The last assertion comes after the 262,144-event block boundary.
+    // The last assertion comes after more than 262,144 events.
     let work = "  n++;\n".repeat(150);
     project.write(
         "src/value.js",
@@ -9414,26 +9496,12 @@ test('adds', () => {
         .succeeds();
     let run = project.supercov(&["runs", "--json"]).json();
     let id = run["data"]["runs"][0]["id"].as_str().unwrap();
-    let entries = read_archive(
-        &project
-            .root
-            .join(".supercov/runs")
-            .join(id)
-            .join("evidence.raw.gz"),
-    )
-    .unwrap();
-    let result = entries
-        .iter()
-        .find(|e| e.path.ends_with(".mcdc.jsonl"))
-        .unwrap();
-    let record: serde_json::Value = serde_json::from_slice(&result.contents).unwrap();
-    let blocks = record["server"]["blocks"].as_array().unwrap();
-    assert!(blocks.len() >= 2);
-    let events: usize = blocks
-        .iter()
-        .flat_map(|block| block["rows"].as_array().unwrap())
-        .map(|row| row[2].as_array().unwrap().len())
-        .sum();
+    let logs = server_logs(&project, id);
+    let [(_, log)] = &logs[..] else {
+        panic!("one test's log, not {}", logs.len());
+    };
+    let events = log["ids"].as_array().unwrap().len();
+    assert!(events > 262_144, "{events}");
     // Publication uses the already parsed records. Make the CLI read the
     // archive itself, including both repeated probes and the single final
     // hit, and check the rebuilt index against the original.
@@ -9495,7 +9563,7 @@ test('adds', () => {
         ("src/value.js:151", 1800),
         ("src/value.js:153", 32),
         ("src/value.js:155", 1768),
-        // Only the last assertion observes this hit, in the second block.
+        // Only the last assertion observes this hit.
         ("src/value.js:156", 1),
         ("src/value.js:158", 1767),
     ] {
@@ -9567,7 +9635,7 @@ process.on('exit', () => {
   const dir = process.env.SUPERCOV_EVIDENCE_DIR;
   const path = join(dir, readdirSync(dir).find(name => name.endsWith('.mcdc.jsonl')));
   const bytes = readFileSync(path);
-  if (JSON.parse(bytes).server.blocks) truncateSync(path, bytes.length - 1);
+  if (JSON.parse(bytes).server.log) truncateSync(path, bytes.length - 1);
 });
 "#,
     );
@@ -9921,6 +9989,108 @@ fn vitest_reads_each_rewritten_test_s_environment_as_it_reads_the_original() {
     let said = ran.stdout() + &ran.stderr();
     ran.succeeds();
     assert!(said.contains(&format!("{} passed", tests.len())), "{said}");
+}
+
+/// `pnpm run test -- <file>` hands its `--` on to the runner, which reads no
+/// option after one: the run's own go before it, and each test keeps what it
+/// recorded, the runner's own filters left as they were.
+#[cfg(unix)]
+#[test]
+fn a_runner_given_operands_after_two_dashes_has_its_tests_attributed() {
+    let project = linked_project(
+        "runner-operands",
+        &[
+            ("package.json", r#"{ "name": "runner-operands" }"#),
+            ("src/pick.js", "exports.pick = (flag) => (flag ? 1 : 2);\n"),
+            (
+                "test/one.test.js",
+                "const { pick } = require('../src/pick.js');\ntest('one', () => { if (pick(true) !== 1) throw new Error('one'); });\n",
+            ),
+            (
+                "test/two.test.js",
+                "const { pick } = require('../src/pick.js');\ntest('two', () => { if (pick(false) !== 2) throw new Error('two'); });\n",
+            ),
+            (
+                "vitest.config.mjs",
+                "export default { test: { globals: true } };\n",
+            ),
+        ],
+    );
+    // Vitest leaves what follows unread; Jest takes it as patterns.
+    for (command, tests) in [
+        (
+            ["npx", "vitest", "run", "--", "test/one.test.js"].as_slice(),
+            2,
+        ),
+        (&["npx", "jest", "--", "test/one.test.js"], 1),
+    ] {
+        passes_plainly(&project, command);
+        let ran = project.supercov(&[&["--"], command].concat());
+        let said = ran.stdout() + &ran.stderr();
+        ran.succeeds();
+        assert!(!said.contains("jest.config.mjs"), "{said}");
+        let summary = project.supercov(&["runs", "latest", "--json"]).json();
+        assert_eq!(summary["data"]["tests"], tests, "{command:?}: {summary}");
+    }
+}
+
+/// `--configLoader` says how Vitest loads configurations, for a workspace
+/// whose own cannot be bundled: under Supercov the project's, and each of its
+/// projects', are loaded by it as well.
+#[cfg(unix)]
+#[test]
+fn vitest_loads_each_configuration_by_the_loader_the_command_names() {
+    let says = |name: &str, rest: &str| {
+        format!(
+            "const how = /\\.timestamp-/.test(new Error().stack) ? 'bundle' : import.meta.url.includes('?') ? 'native' : 'runner';\nconsole.log('CONFIG {name} ' + how);\nexport default {{ test: {{ {rest} }} }};\n"
+        )
+    };
+    let root = says(
+        "root",
+        "projects: ['packages/*/vitest.config.js', { extends: true, test: { name: 'root', include: ['test/*.test.js'] } }]",
+    );
+    let package = says("a", "name: 'a'");
+    let test = "import { expect, test } from 'vitest';\nimport { one } from '../src/one.js';\ntest('one', () => expect(one()).toBe(1));\n";
+    let project = linked_project(
+        "vitest-config-loader",
+        &[
+            ("package.json", r#"{ "name": "loader", "type": "module" }"#),
+            ("vitest.config.js", &root),
+            ("src/one.js", "export const one = () => 1;\n"),
+            ("test/one.test.js", test),
+            ("packages/a/vitest.config.js", &package),
+            ("packages/a/src/one.js", "export const one = () => 1;\n"),
+            ("packages/a/test/one.test.js", test),
+        ],
+    );
+    let configurations = |said: &str| {
+        said.lines()
+            .filter(|line| line.starts_with("CONFIG "))
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    for (options, loader) in [
+        ([].as_slice(), "bundle"),
+        (&["--configLoader=runner"], "runner"),
+        (&["--config-loader", "native"], "native"),
+    ] {
+        let command = [&["npx", "vitest", "run"], options].concat();
+        passes_plainly(&project, &command);
+        let ran = project.supercov(&[&["--"], &command[..]].concat());
+        let said = ran.stdout() + &ran.stderr();
+        ran.succeeds();
+        assert_eq!(
+            configurations(&said),
+            [
+                format!("CONFIG a {loader}"),
+                format!("CONFIG root {loader}")
+            ]
+            .into(),
+            "{said}"
+        );
+        let summary = project.supercov(&["runs", "latest", "--json"]).json();
+        assert_eq!(summary["data"]["tests"], 2, "{summary}");
+    }
 }
 
 #[cfg(unix)]
@@ -21812,15 +21982,24 @@ fn a_browser_suite_whose_rust_worker_cannot_be_prepared_says_so() {
             "fs.create_dir_all#rust-worker.evidence.create-dir-all",
             "rust-worker.evidence.create-dir-all",
         ),
-        ("fs.write@7", "rust-worker-0"),
+        ("fs.write#rust-worker.inspectors.hook", "rust-worker-0"),
         (
             "fs.create_dir_all#rust-worker.inspectors.create-dir-all",
             "rust-worker.inspectors.create-dir-all",
         ),
-        ("fs.write@8", "injected fault at fs"),
-        ("fs.write@9", "injected fault at fs"),
-        ("fs.read_to_string@21", "wrangler.toml"),
-        ("fs.write@10", "wrangler.toml"),
+        (
+            "fs.write#rust-worker.point-at-entry.registry",
+            "rust-worker.point-at-entry.registry",
+        ),
+        (
+            "fs.write#rust-worker.point-at-entry.entry",
+            "rust-worker.point-at-entry.entry",
+        ),
+        (
+            "fs.read_to_string#rust-worker.rewrite-config.read",
+            "wrangler.toml",
+        ),
+        ("fs.write#rust-worker.rewrite-config.write", "wrangler.toml"),
         // The Worker crate's inputs captured and digested, and the crate
         // prepared for its build.
         ("fs.canonicalize@12", "injected fault at fs"),
@@ -21871,7 +22050,10 @@ fn a_browser_suite_whose_rust_worker_cannot_be_prepared_says_so() {
     project.commit("worker");
     let ran = project.supercov_with(
         &["--", "node", "--test"],
-        &[("SUPERCOV_TEST_FAULT", "fs.write@10")],
+        &[(
+            "SUPERCOV_TEST_FAULT",
+            "fs.write#rust-worker.rewrite-config.write",
+        )],
     );
     let stderr = ran.stderr();
     assert_eq!(ran.code(), 1, "{stderr}");
@@ -23303,21 +23485,15 @@ fn a_javascript_run_whose_record_step_fails_says_so() {
     ] {
         let project = Project::cart("js-records");
         project.write(".gitignore", "out/\nnode_modules/\n");
-        project.commit("ignore");
-        // A local attempt can finish without a server directory. Use
-        // a durable journal when injecting the failure that removes it.
-        let durable = if fault.ends_with("remove-stored-tree-deferred-4") {
-            "1"
-        } else {
-            "0"
-        };
-        let ran = project.supercov_with(
-            &["--", "node", "--test"],
-            &[
-                ("SUPERCOV_TEST_FAULT", fault),
-                ("SUPERCOV_DURABLE_EVIDENCE_EACH_TEST", durable),
-            ],
+        // What a file reaches before its tests is in a journal: the run has
+        // the directory `remove-stored-tree-deferred-4` removes.
+        project.write(
+            "test/load.test.js",
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { total } from '../src/cart.js';\nconst none = total([]);\ntest('nothing', () => assert.equal(none, 0));\n",
         );
+        project.commit("ignore");
+        let ran =
+            project.supercov_with(&["--", "node", "--test"], &[("SUPERCOV_TEST_FAULT", fault)]);
         let stderr = ran.stderr();
         assert_eq!(ran.code(), 1, "{fault}: {stderr}");
         assert!(
@@ -23478,21 +23654,21 @@ fn a_stored_query_that_cannot_read_its_runs_is_refused() {
 fn a_javascript_run_that_cannot_write_its_copy_says_so() {
     for (fault, file) in [
         ("fs.rename@31", "nodeTypes.cjs"),
-        ("fs.rename@65", "vitestStrongSpawner.mjs"),
-        ("fs.rename@66", "runtime.d.mts"),
-        ("fs.rename@67", "playwright.mjs"),
-        ("fs.rename@69", "playwright.config.mjs"),
-        ("fs.rename@70", "vitest.config.mjs"),
-        ("fs.rename@72", ".layout/src/cart.js.json"),
-        ("fs.rename@74", "vitestCommands.mjs"),
+        ("fs.rename@66", "vitestStrongSpawner.mjs"),
+        ("fs.rename@67", "runtime.d.mts"),
+        ("fs.rename@68", "playwright.mjs"),
+        ("fs.rename@70", "playwright.config.mjs"),
+        ("fs.rename@71", "vitest.config.mjs"),
+        ("fs.rename@73", ".layout/src/cart.js.json"),
+        ("fs.rename@75", "vitestCommands.mjs"),
         ("fs.create_dir_all@12", ".authored/test"),
-        ("fs.rename@76", "test/cart.test.js"),
-        ("fs.rename@77", "authored-sources.json"),
-        ("fs.rename@78", "statement-exclusions.json"),
-        ("fs.rename@79", "mutants.json"),
-        ("fs.rename@80", "manifest.json"),
-        ("fs.rename@81", "instrumentation-complete"),
-        ("fs.rename@82", "injected fault at fs"),
+        ("fs.rename@77", "test/cart.test.js"),
+        ("fs.rename@78", "authored-sources.json"),
+        ("fs.rename@79", "statement-exclusions.json"),
+        ("fs.rename@80", "mutants.json"),
+        ("fs.rename@81", "manifest.json"),
+        ("fs.rename@82", "instrumentation-complete"),
+        ("fs.rename@83", "injected fault at fs"),
     ] {
         let project = Project::cart("js-copy-writes");
         project.write(".gitignore", "out/\nnode_modules/\n");
@@ -23892,7 +24068,7 @@ fn a_test_file_whose_assertions_cannot_be_read_runs_unattributed() {
         &["--", "node", "--test"],
         &[(
             "SUPERCOV_TEST_FAULT",
-            "fs.read_to_string#javascript-frontend.track-assertions.read-to-string@2",
+            "fs.read_to_string#javascript-frontend.track-assertions.read-to-string",
         )],
     );
     let stderr = ran.stderr();
@@ -40804,26 +40980,22 @@ test("book", () => {
         .succeeds();
     let lines = project.latest();
 
-    let records = |run: &str| {
-        use std::io::Read as _;
-        let compressed = std::fs::read(
-            project
-                .root
-                .join(".supercov/runs")
-                .join(run)
-                .join("evidence.raw.gz"),
-        )
-        .unwrap();
-        let mut text = String::new();
-        flate2::read::GzDecoder::new(compressed.as_slice())
-            .read_to_string(&mut text)
-            .unwrap();
-        text
+    let recorded = |run: &str| {
+        server_logs(&project, run)
+            .iter()
+            .flat_map(|(_, log)| logged_types(log).into_keys())
+            .collect::<std::collections::BTreeSet<_>>()
     };
-    let (every, only) = (records(&full), records(&lines));
-    for kind in ["\"type\":\"decision\"", "\"type\":\"logical\""] {
-        assert!(every.contains(kind), "a full run records {kind}");
-        assert!(!only.contains(kind), "a lines run records no {kind}");
+    let (every, only) = (recorded(&full), recorded(&lines));
+    for kind in ["decision", "logical"] {
+        assert!(
+            every.contains(kind),
+            "a full run records a {kind}: {every:?}"
+        );
+        assert!(
+            !only.contains(kind),
+            "a lines run records a {kind}: {only:?}"
+        );
     }
     // A run that lists mutants places every probe: decision mutants are
     // judged by the decisions' values.
@@ -40834,7 +41006,7 @@ test("book", () => {
         )
         .succeeds();
     assert!(
-        records(&project.latest()).contains("\"type\":\"decision\""),
+        recorded(&project.latest()).contains("decision"),
         "a lines run with mutants records decisions"
     );
 

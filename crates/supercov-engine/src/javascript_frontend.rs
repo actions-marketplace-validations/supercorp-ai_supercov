@@ -88,6 +88,7 @@ const RUNTIME_FILES: &[(&str, &[u8])] = runtime_files![
     "runnerEvidence.cjs",
     "runtime.mjs",
     "snapshots.mjs",
+    "sourceMaps.cjs",
     "sourceText.cjs",
     "strongAvaHost.mjs",
     "strongJestHost.mjs",
@@ -1043,13 +1044,6 @@ fn copy_runtime(generated: &Path, collector_id: &str) -> Result<(), JavascriptFr
 fn runtime_declarations() -> String {
     // (helper, how many arguments come before the value it returns)
     const VALUES: &[(&str, usize)] = &[
-        ("selectionRight", 1),
-        ("selectionEnd", 1),
-        ("optionalSelect", 2),
-        ("optionalCallReached", 1),
-        ("optionalCallEnd", 1),
-        ("defaultSelected", 1),
-        ("tryCatch", 1),
         ("mcdcCondition", 2),
         ("mcdcEnd", 1),
         ("defaultSelectedV2", 2),
@@ -1068,16 +1062,7 @@ fn runtime_declarations() -> String {
     ];
     const OTHERS: &[&str] = &[
         "coverageHit",
-        "selectionBegin",
-        "optionalCallBegin",
-        "optionalCallContinued",
-        "defaultEntered",
         "defaultEnteredV2",
-        "tryBegin",
-        "tryEnd",
-        "loopBegin",
-        "loopEntered",
-        "loopEnd",
         "mcdcBegin",
         "registerProbeV2",
         "coverageHitV2",
@@ -1698,6 +1683,10 @@ fn write_vitest_config(
          // package may be nested and have no dependencies hoisted to the root.\n\
          // Resolving through Vitest's real entry also supports strict pnpm.\n\
          const discoveredConfig = {original};\n\
+         // Node's own, which Vite does not rewrite: it bundles a config with\n\
+         // all it imports by name on every run, and its `runner` loader runs\n\
+         // what one imports as an ES module, CommonJS too.\n\
+         const supercovImport = new Function('url', 'return import(url)');\n\
          const supercovRequire = createRequire(import.meta.url);\n\
          const supercovLoadVite = async () => {{\n\
            const originalPath = process.env.SUPERCOV_ORIGINAL_VITEST_CONFIG || discoveredConfig;\n\
@@ -1712,7 +1701,7 @@ fn write_vitest_config(
              }}\n\
              // Initialization errors belong to this dependency; do not hide\n\
              // them by falling back to another installed version.\n\
-             return await import(pathToFileURL(entry).href);\n\
+             return await supercovImport(pathToFileURL(entry).href);\n\
            }}\n\
            // A specifier the config's bundler cannot read: a literal one is\n\
            // reported as unresolved on every run where only Vitest's own\n\
@@ -1724,11 +1713,8 @@ fn write_vitest_config(
          // setup file switches each test file's mutant on, and the strong\n\
          // reporter runs the plan in stages instead of one run.\n\
          const supercovStrong = Boolean(process.env.SUPERCOV_STRONG_PLAN);\n\
-         // By a URL no bundler reads: Vite bundles a config with all it\n\
-         // imports by name, on every run.\n\
-         const supercovImport = (file) => import(new URL(file, import.meta.url).href);\n\
-         const {{ default: SupercovReporter }} = await supercovImport(supercovStrong ? './node_modules/vitestStrongReporter.mjs' : './node_modules/vitestReporter.mjs');\n\
-         const {{ supercovBrowserCommands }} = await supercovImport('./vitestCommands.mjs');\n\
+         const {{ default: SupercovReporter }} = await supercovImport(new URL(supercovStrong ? './node_modules/vitestStrongReporter.mjs' : './node_modules/vitestReporter.mjs', import.meta.url).href);\n\
+         const {{ supercovBrowserCommands }} = await supercovImport(new URL('./vitestCommands.mjs', import.meta.url).href);\n\
          const viteNamespace = await supercovLoadVite();\n\
          import {{ resolve }} from 'node:path';\n\
          const supercovNodeSetup = supercovStrong ? 'vitestStrong.mjs' : 'vitest.mjs';\n\
@@ -1784,7 +1770,8 @@ fn write_vitest_config(
          }};\n\
          export default async function supercovVitestConfig(env) {{\n\
            const originalPath = process.env.SUPERCOV_ORIGINAL_VITEST_CONFIG || discoveredConfig;\n\
-           const loaded = originalPath ? await loadConfigFromFile(env, originalPath, process.cwd()) : undefined;\n\
+           // By the loader the command names, as Vitest loaded this one.\n\
+           const loaded = originalPath ? await loadConfigFromFile(env, originalPath, process.cwd(), undefined, undefined, process.__SUPERCOV_VITEST_CONFIG_LOADER__) : undefined;\n\
            const config = mergeConfig(loaded?.config ?? {{}}, {{\n\
              cacheDir: resolve(process.cwd(), '.supercov/vitest-cache'),\n\
              test: {{ setupFiles: [resolve(process.cwd(), supercovSetupFile(loaded?.config))], maxConcurrency: 1, ...supercovBrowserTest(loaded?.config) }},\n\
@@ -2120,8 +2107,9 @@ export function supercovBrowserCommands(root) {\n\
 }\n";
     atomic_write(&generated.join("vitestCommands.mjs"), adapter.as_bytes())
 }
-/// Tracks the assertions of one file in the source scope: the calls it
-/// made, once it was rewritten, or nothing for a file left as written.
+/// Tracks the assertions of one file in the source scope that runs as its
+/// author wrote it: the calls it made, once it was rewritten, or nothing for
+/// a file left as written.
 fn track_assertions(
     workspace: &Path,
     project: &CoverageProject,
@@ -2173,7 +2161,8 @@ fn track_assertions(
 /// What instrumenting one source gave: the file it wrote, or why it runs as
 /// written.
 enum InstrumentedSource {
-    Measured(Box<crate::js_instrumenter::CandidateOutput>),
+    /// With the assertions it tracks; none where it runs as written.
+    Measured(Box<crate::js_instrumenter::CandidateOutput>, Option<usize>),
     Unmeasured(CandidateLimitation),
 }
 
@@ -2209,10 +2198,23 @@ fn instrument_source(
     let elide = crate::typescript_imports::elides_type_imports(workspace, file);
     let instrumented = timed(&SETUP.instrument_ns, || {
         crate::fault::or("instrument-source", injected_instrumentation_error, || {
-            instrument_with_import_policy(&source, file, &capability_wrapper, elide)
+            let mut output =
+                instrument_with_import_policy(&source, file, &capability_wrapper, elide)?;
+            // A strong pass's file with no switch runs as written: the
+            // instrumenter gives it back as it read it, with no runtime.
+            if output.runtime.is_none() {
+                return Ok((output, None));
+            }
+            let assertions = crate::js_instrumenter::track_measured_assertions(
+                &mut output,
+                &source,
+                file,
+                std::slice::from_ref(&project.playwright_module),
+            )?;
+            Ok((output, Some(assertions)))
         })
     });
-    let mut output = match instrumented {
+    let (mut output, assertions) = match instrumented {
         Ok(output) => output,
         // A file the parser rejects runs as written: the suite may never
         // load it, and one that does fails there as it would without
@@ -2255,11 +2257,9 @@ fn instrument_source(
             });
         }
     };
-    // A strong pass's file with no switch runs as written: the instrumenter
-    // gives it back as it read it, with no runtime.
-    if crate::js_instrumenter::strong_enabled() && output.runtime.is_none() {
+    if assertions.is_none() {
         write_authored(workspace, file, &source)?;
-        return Ok(InstrumentedSource::Measured(Box::new(output)));
+        return Ok(InstrumentedSource::Measured(Box::new(output), None));
     }
     // A directly run TypeScript file names its helpers' types from the
     // runtime's declarations, which sit beside the runtime in the
@@ -2329,7 +2329,7 @@ fn instrument_source(
         serde_json::Value::Object(layout).to_string().as_bytes(),
     )?;
     atomic_write(&path, code.as_bytes())?;
-    Ok(InstrumentedSource::Measured(Box::new(output)))
+    Ok(InstrumentedSource::Measured(Box::new(output), assertions))
 }
 
 /// Prepare the complete JavaScript frontend inside an isolated workspace.
@@ -2412,15 +2412,21 @@ pub fn prepare_javascript_frontend(
     });
     // Each file's mutants with their links, kept beside the manifest.
     let mut mutants = BTreeMap::new();
+    let mut assertion_calls = 0;
+    let mut rewritten = BTreeSet::new();
     for (file, instrumented) in project.source_files.iter().zip(instrumented) {
-        let output = match instrumented? {
-            InstrumentedSource::Measured(output) => *output,
+        let (output, assertions) = match instrumented? {
+            InstrumentedSource::Measured(output, assertions) => (*output, assertions),
             InstrumentedSource::Unmeasured(limitation) => {
                 limitations.insert(limitation.id.clone(), limitation);
                 continue;
             }
         };
         authored.insert(file.clone());
+        if let Some(assertions) = assertions {
+            assertion_calls += assertions;
+            rewritten.insert(file.as_str());
+        }
         exclusions.extend(output.excluded_statements);
         if !output.mutants.is_empty() {
             mutants.insert(file.clone(), output.mutants);
@@ -2457,11 +2463,16 @@ pub fn prepare_javascript_frontend(
     // The test files too, each on its own; a file's authored copy is kept
     // once, so one already kept as a source is not written again.
     let kept = &authored;
-    let instrumented = crate::threads::parallel_map(&project.source_scope.entries, |entry| {
+    let as_written = project
+        .source_scope
+        .entries
+        .iter()
+        .filter(|entry| !rewritten.contains(entry.file.as_str()))
+        .collect::<Vec<_>>();
+    let instrumented = crate::threads::parallel_map(&as_written, |entry| {
         track_assertions(workspace, project, kept, entry)
     });
-    let mut assertion_calls = 0;
-    for (entry, instrumented) in project.source_scope.entries.iter().zip(instrumented) {
+    for (entry, instrumented) in as_written.into_iter().zip(instrumented) {
         if let Some(assertions) = instrumented? {
             authored.insert(entry.file.clone());
             assertion_calls += assertions;
@@ -2651,7 +2662,7 @@ mod tests {
             ("fs.read@2", "frontend-evidence/statement-exclusions.json:"),
             ("fs.read@3", "instrumentation-complete:"),
             ("fs.read@5", ".authored/src/example.mjs:"),
-            ("fs.read@54", "node_modules/strongJestHost.mjs:"),
+            ("fs.read@55", "node_modules/strongJestHost.mjs:"),
             // Read back to adapt: Playwright's runtime, the module hooks, a source.
             ("fs.read_to_string@1", "node_modules/playwright.mjs:"),
             ("fs.read_to_string@2", "node_modules/moduleHooks.cjs:"),
@@ -2660,8 +2671,8 @@ mod tests {
             ("fs.open_with@1", "-write-"),
             ("fs.write_all@1", "-write-"),
             ("fs.rename@1", "node_modules/package.json:"),
-            ("fs.rename@50", "node_modules/strongVitestHost.mjs:"),
-            ("fs.rename@52", "node_modules/tap.mjs:"),
+            ("fs.rename@51", "node_modules/strongVitestHost.mjs:"),
+            ("fs.rename@53", "node_modules/tap.mjs:"),
         ] {
             let (source_root, workspace, project) = frontend_fixture();
             let prepared = crate::fault::during(fault, || prepare_and_reload(&workspace, &project));
@@ -3133,6 +3144,70 @@ for (const x of [1]) { break; }\n";
                 ends_after(typed, "return x; }", 0),
                 ends_after(typed, "\n  return 0;\n", 0)
             ])
+        );
+        let _ = fs::remove_dir_all(source_root);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    /// A source that asserts is one copy with one map, the author's file's,
+    /// and one loader: its assertions were a second pass over the written
+    /// copy, whose map of the instrumented text won. One whose edits cannot
+    /// be laid in runs as written.
+    #[test]
+    fn a_source_that_asserts_keeps_its_one_map() {
+        let source = "import assert from 'node:assert';\nexport function check(value) {\n  assert(value > 2);\n  return value;\n}\n";
+        let fixture = || {
+            let (source_root, workspace, _) = frontend_fixture();
+            for root in [&source_root, &workspace] {
+                fs::write(root.join("src/check.mjs"), source).unwrap();
+            }
+            let project = discover_coverage_project(
+                &source_root,
+                &BTreeMap::new(),
+                &["node".into(), "--test".into()],
+            )
+            .unwrap();
+            (source_root, workspace, project)
+        };
+        let (source_root, workspace, project) = fixture();
+        let prepared =
+            prepare_javascript_frontend(&workspace, &project, "collector", "cache").unwrap();
+        // The test's own assertion, and the source's.
+        assert_eq!(prepared.assertion_calls, 2);
+        let code = fs::read_to_string(workspace.join("src/check.mjs")).unwrap();
+        for once in [
+            "sourceMappingURL",
+            crate::js_instrumenter::RUNTIME_LOADER_START,
+            "(\"node:assert.ok\", \"src/check.mjs:3:3\", ",
+        ] {
+            assert_eq!(code.matches(once).count(), 1, "{once} in {code}");
+        }
+        let layout = checked_layout(&workspace, "src/check.mjs");
+        assert_eq!(layout["x_supercovReplaced"], serde_json::json!([]));
+        assert_eq!(
+            fs::read_to_string(workspace.join(AUTHORED_DIRECTORY).join("src/check.mjs")).unwrap(),
+            source
+        );
+        let _ = fs::remove_dir_all(source_root);
+        let _ = fs::remove_dir_all(workspace);
+
+        let (source_root, workspace, project) = fixture();
+        let prepared = crate::fault::during("text-edits", || {
+            prepare_javascript_frontend(&workspace, &project, "collector", "cache")
+        })
+        .unwrap();
+        assert!(
+            prepared
+                .manifest
+                .limitations
+                .iter()
+                .any(|limitation| limitation.id == "javascript-file-not-parsed#src/check.mjs"),
+            "{:?}",
+            prepared.manifest.limitations
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("src/check.mjs")).unwrap(),
+            source
         );
         let _ = fs::remove_dir_all(source_root);
         let _ = fs::remove_dir_all(workspace);
@@ -3948,7 +4023,8 @@ for (const x of [1]) { break; }\n";
     }
 
     /// A strong pass keeps the authored copy of a source it gives no switch,
-    /// which runs as written; a copy that cannot be kept stops the
+    /// which runs as written, but for the assertions it makes: those are
+    /// tracked as a test file's are. A copy that cannot be kept stops the
     /// preparation.
     #[test]
     fn a_strong_pass_keeps_a_source_it_gives_no_switch_as_written() {
@@ -3957,11 +4033,25 @@ for (const x of [1]) { break; }\n";
         STRONG_FILES_FOR_TEST.with(|files| *files.borrow_mut() = Some(Default::default()));
         let authored =
             |workspace: &Path| workspace.join(AUTHORED_DIRECTORY).join("src/example.mjs");
-        let (source_root, workspace, project) = frontend_fixture();
+        let (source_root, workspace, _) = frontend_fixture();
+        let asserts =
+            "import assert from 'node:assert';\nexport const check = (value) => assert(value);\n";
+        for root in [&source_root, &workspace] {
+            fs::write(root.join("src/check.mjs"), asserts).unwrap();
+        }
+        let project = discover_coverage_project(
+            &source_root,
+            &BTreeMap::new(),
+            &["node".into(), "--test".into()],
+        )
+        .unwrap();
         let kept = prepare_javascript_frontend(&workspace, &project, "collector", "cache");
         let written = fs::read_to_string(source_root.join("src/example.mjs")).unwrap();
         let ran = fs::read_to_string(workspace.join("src/example.mjs")).unwrap();
         let copy = fs::read_to_string(authored(&workspace)).unwrap();
+        let tracked = fs::read_to_string(workspace.join("src/check.mjs")).unwrap();
+        let untracked =
+            fs::read_to_string(workspace.join(AUTHORED_DIRECTORY).join("src/check.mjs")).unwrap();
         let _ = fs::remove_dir_all(source_root);
         let _ = fs::remove_dir_all(workspace);
 
@@ -3975,9 +4065,15 @@ for (const x of [1]) { break; }\n";
         STRONG_FILES_FOR_TEST.with(|files| *files.borrow_mut() = None);
         STRONG_FOR_TEST.with(|flag| flag.set(None));
 
-        kept.unwrap();
+        // The test's own assertion, and the source's.
+        assert_eq!(kept.unwrap().assertion_calls, 2);
         assert_eq!(ran, written);
         assert_eq!(copy, written);
+        assert!(
+            tracked.contains("(\"node:assert.ok\", \"src/check.mjs:2:33\""),
+            "{tracked}"
+        );
+        assert_eq!(untracked, asserts);
         assert!(blocked.is_err());
     }
 
