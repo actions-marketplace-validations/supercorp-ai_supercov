@@ -8978,7 +8978,6 @@ fn rewritten_test_file(project: &Project, file: &str) -> String {
 
 /// The command's own run, without Supercov: the fixture is right before
 /// Supercov is asked to keep it so.
-#[cfg(unix)]
 fn passes_plainly(project: &Project, command: &[&str]) {
     let ran = std::process::Command::new(command[0])
         .args(&command[1..])
@@ -21113,6 +21112,122 @@ fn a_crate_builds_with_the_rustflags_its_cargo_configuration_sets() {
     }
 }
 
+/// Tests are built with the debug information a backtrace reads and no more:
+/// a test that reads its own, inlined functions included, and a build script
+/// that asks whether there is any see what they see under `cargo test`. The
+/// tests and the doctests share one library, and what the project says about
+/// debug information is kept.
+#[test]
+fn a_rust_build_holds_the_debug_information_a_backtrace_reads() {
+    let project = Project::empty("rust-debug-information");
+    let manifest = "[package]\nname = \"traced\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    project.write("Cargo.toml", manifest);
+    project.write(
+        "build.rs",
+        "fn main() {\n    println!(\"cargo:rustc-env=DEBUG_ASKED={}\", std::env::var(\"DEBUG\").unwrap());\n}\n",
+    );
+    project.write(
+        "src/lib.rs",
+        r#"#[inline(always)]
+fn inner() -> String {
+    std::backtrace::Backtrace::force_capture().to_string()
+}
+
+/// ```
+/// assert!(traced::outer().contains("traced::outer"));
+/// ```
+pub fn outer() -> String {
+    inner()
+}
+
+pub const DEBUG: &str = env!("DEBUG_ASKED");
+"#,
+    );
+    project.write(
+        "tests/trace.rs",
+        r#"#[test]
+fn reads_its_own_backtrace() {
+    let trace = traced::outer().replace('\\', "/");
+    let mut rest = trace.as_str();
+    for next in [
+        "traced::inner",
+        "src/lib.rs:3",
+        "traced::outer",
+        "src/lib.rs:10",
+        "trace::reads_its_own_backtrace",
+        "tests/trace.rs:3",
+    ] {
+        let at = rest.find(next).unwrap_or_else(|| panic!("{next}: {trace}"));
+        rest = &rest[at + next.len()..];
+    }
+}
+
+#[test]
+fn has_debug_information() {
+    assert_eq!(traced::DEBUG, "true");
+}
+"#,
+    );
+    // Every rustc a build starts, one line each.
+    #[cfg(unix)]
+    {
+        project.write_script(
+            "rustc.sh",
+            "#!/bin/sh\necho \"$@\" >> \"$COMPILED\"\nexec \"$@\"\n",
+        );
+        project.write(
+            ".cargo/config.toml",
+            "[build]\nrustc-wrapper = \"./rustc.sh\"\n",
+        );
+    }
+    project.write(".gitignore", "target/\ncompiled.txt\n");
+    project.git(&["init", "-q"]);
+    let compiled = project.root.join("compiled.txt");
+    // The debug information of each library built for tests to link.
+    let levels = |command: &mut std::process::Command| {
+        std::fs::write(&compiled, "").unwrap();
+        let ran = command
+            .env("COMPILED", &compiled)
+            .env_remove("CARGO_PROFILE_DEV_DEBUG")
+            .env_remove("CARGO_PROFILE_TEST_DEBUG")
+            .output()
+            .unwrap();
+        assert!(
+            ran.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&ran.stdout),
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        std::fs::read_to_string(&compiled)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("--crate-name traced ") && !line.contains(" --test "))
+            .filter_map(|line| {
+                Some(
+                    line.split_once("debuginfo=")?
+                        .1
+                        .split(' ')
+                        .next()?
+                        .to_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    for (profile, plain, measured) in [
+        ("", "2", "1"),
+        ("\n[profile.dev]\ndebug = \"full\"\n", "2", "2"),
+    ] {
+        project.write("Cargo.toml", &format!("{manifest}{profile}"));
+        let mut cargo = std::process::Command::new("cargo");
+        let of_cargo = levels(cargo.arg("test").current_dir(&project.root));
+        let of_supercov = levels(&mut project.supercov_command(&["--", "cargo", "test"]));
+        if cfg!(unix) {
+            assert_eq!(of_cargo, [plain], "{profile}");
+            assert_eq!(of_supercov, [measured], "{profile}");
+        }
+    }
+}
+
 /// A Ruby new enough for Supercov's Ruby frontend (3.3 or newer).
 #[cfg(unix)]
 fn ruby() -> Option<String> {
@@ -21957,7 +22072,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.read_to_string@4",
             "fs.read_to_string@5",
             "fs.read_to_string@6",
-            "fs.write@3",
+            "fs.write#rust-project.write-source => rust-project.write-source",
             "fs.write#rust-project.write-runtime => rust-project.write-runtime",
             "fs.create_dir_all#rust-test-runner.evidence-root => rust-test-runner.evidence-root",
             "fs.create_dir_all#rust-build-cache.write => rust-build-cache.write",
@@ -21980,7 +22095,8 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.read@5",
             "fs.open@1",
             "fs.read_dir@5",
-            "fs.create_dir_all#rust-run.target => rust-run.target",
+            "fs.create_dir_all#rust-build-cache.target => rust-build-cache.target",
+            "fs.write#rust-build-cache.write-kind => rust-build-cache.write-kind",
             "fs.create_dir_all#rust-build-cache.owner-directory => rust-build-cache.owner-directory",
             "fs.read_dir@11",
             "fs.read_dir#7@3",
@@ -26846,6 +26962,165 @@ fn a_python_test_whose_process_ends_during_it_is_failed_and_credited() {
     contains_all(&dies, &["outcome failed", "line: pkg/w.py:2"]);
     let summary = project.supercov(&["runs", "latest"]).succeeds();
     contains_all(&summary, &["Passed      1", "Failed      1"]);
+}
+
+/// A test puts a stand-in for what its code calls, or takes it away, and
+/// that is still so as Supercov records what the test ran: the test gives it
+/// back in a cleanup. Each such test passes as it does without Supercov, is
+/// credited with what it ran, a module it is the first to import included,
+/// and is one a mutation pass can run. The code it tests calls the stand-in.
+#[test]
+fn a_python_test_s_stand_ins_are_not_what_supercov_calls() {
+    let project = Project::empty("python-stand-ins");
+    project.write(".gitignore", ".supercov\n__pycache__\n");
+    project.write("pkg/__init__.py", "");
+    project.write(
+        "pkg/w.py",
+        "def double(n):\n    return n * 2 if n else 0\n\n\ndef down(n):\n    while n > 0:\n        n -= 1\n    return n\n\n\ndef first(path):\n    return open(path)[0]\n\n\ndef sent(n):\n    return n + 1 if n > 2 and n < 9 else 0\n",
+    );
+    project.write("tests/__init__.py", "");
+    project.write(
+        "tests/test_w.py",
+        r#"import builtins
+import importlib
+import marshal
+import os
+import pickle
+import subprocess
+import sys
+import time
+import unittest
+
+from pkg.w import double, down, first, sent
+
+# What cloudpickle, and so joblib, Ray and Dask, do with a function that
+# another process cannot import: its code goes, with the globals that names.
+RECEIVER = """import marshal, pickle, sys, types
+code, space = pickle.load(sys.stdin.buffer)
+print(types.FunctionType(marshal.loads(code), space)(3))
+"""
+
+
+class W(unittest.TestCase):
+    def test_a_function_sent_to_another_process(self):
+        names = [name for name in sent.__code__.co_names if name in sent.__globals__]
+        space = {name: sent.__globals__[name] for name in names}
+        message = pickle.dumps((marshal.dumps(sent.__code__), space))
+        ran = subprocess.run([sys.executable, "-c", RECEIVER], input=message, capture_output=True)
+        self.assertEqual((ran.stdout.split(), ran.stderr), ([b"4"], b""))
+
+    def without(self, *functions):
+        for module, name in functions:
+            if hasattr(module, name):
+                self.addCleanup(setattr, module, name, getattr(module, name))
+                setattr(module, name, None)
+
+    def test_an_endless_loop(self):
+        self.without((builtins, "open"), (os, "write"), (time, "monotonic"))
+        self.assertEqual(down(2), 0)
+
+    def test_a_file_of_its_own(self):
+        self.addCleanup(setattr, builtins, "open", open)
+        builtins.open = lambda path: [path, "read"]
+        self.assertEqual(first("a"), "a")
+
+
+def lacking(module, name, late):
+    def test(self):
+        self.without((module, name))
+        self.assertEqual(double(2), 4)
+        self.assertEqual(importlib.import_module(f"pkg.{late}").half(4), 2)
+    return test
+
+
+for module, names in [
+    (builtins, ["open", "sorted"]),
+    (os, ["close", "fstat", "ftruncate", "getpid", "open", "pwrite", "write"]),
+    (sys, ["_getframe", "getrefcount"]),
+    (time, ["monotonic", "time", "time_ns"]),
+]:
+    for name in names:
+        late = f"late_{module.__name__}_{name}"
+        setattr(W, f"test_without_{module.__name__}_{name}", lacking(module, name, late))
+"#,
+    );
+    let gone = [
+        "builtins_open",
+        "builtins_sorted",
+        "os_close",
+        "os_fstat",
+        "os_ftruncate",
+        "os_getpid",
+        "os_open",
+        "os_pwrite",
+        "os_write",
+        "sys__getframe",
+        "sys_getrefcount",
+        "time_monotonic",
+        "time_time",
+        "time_time_ns",
+    ];
+    for name in gone {
+        project.write(
+            &format!("pkg/late_{name}.py"),
+            "def half(n):\n    return n // 2 if n else 0\n",
+        );
+    }
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let command = [
+        "python3", "-m", "unittest", "discover", "-s", "tests", "-t", ".",
+    ];
+    passes_plainly(&project, &command);
+    let measured = [&["--"][..], &command].concat();
+    project.supercov(&measured).succeeds();
+    for name in gone {
+        let test = project
+            .supercov(&[
+                "runs",
+                "latest",
+                "test",
+                &format!("tests.test_w.W.test_without_{name}"),
+            ])
+            .succeeds();
+        contains_all(
+            &test,
+            &[
+                "outcome passed",
+                "line: pkg/w.py:2",
+                &format!("line: pkg/late_{name}.py:2"),
+            ],
+        );
+    }
+    // What the function ran where it was sent is this test's: that process
+    // records too, and what the function came with is its own.
+    let sent = project
+        .supercov(&[
+            "runs",
+            "latest",
+            "test",
+            "tests.test_w.W.test_a_function_sent_to_another_process",
+        ])
+        .succeeds();
+    contains_all(&sent, &["outcome passed", "line: pkg/w.py:16"]);
+    #[cfg(unix)]
+    {
+        let reply = project
+            .supercov(&[&["mutants", "--file", "pkg/w.py", "--json"][..], &measured].concat())
+            .json();
+        assert_eq!(reply["summary"]["error"], 0, "{reply}");
+        let statuses = strong_statuses(&project);
+        for (id, status) in [
+            ("pkg/w.py:2:12-2:17:ArithmeticOperator:/", "killed"),
+            ("pkg/w.py:7:9-7:15:AssignmentOperator:+=", "timeout"),
+        ] {
+            assert_eq!(
+                statuses.get(id).map(String::as_str),
+                Some(status),
+                "{id}: {statuses:?}"
+            );
+        }
+    }
 }
 
 /// The same of a Ruby test: its process ends during it, after a test that
@@ -31930,9 +32205,13 @@ fn strong_statuses(project: &Project) -> std::collections::BTreeMap<String, Stri
 fn assert_cart_verdicts(project: &Project, command: &[&str], runner: &str) -> serde_json::Value {
     let mut measure = vec!["--"];
     measure.extend_from_slice(command);
-    project
-        .supercov_with(&measure, &[("SUPERCOV_MUTANTS", "1")])
-        .succeeds();
+    let mutants = [("SUPERCOV_MUTANTS", "1")];
+    if runner.contains("browser") {
+        project.supercov_in_a_browser(&measure, &mutants)
+    } else {
+        project.supercov_with(&measure, &mutants)
+    }
+    .succeeds();
     let ran = project.supercov(&["runs", "latest", "mutants", "test", "--json"]);
     let said = ran.stderr();
     let reply = ran.json();
@@ -32378,7 +32657,7 @@ fn mutants_test_runs_vitest_browser_mode_mutants_one_job_at_a_time() {
     );
     let plan = {
         browser
-            .supercov_with(
+            .supercov_in_a_browser(
                 &["--", "npx", "vitest", "run"],
                 &[("SUPERCOV_MUTANTS", "1")],
             )

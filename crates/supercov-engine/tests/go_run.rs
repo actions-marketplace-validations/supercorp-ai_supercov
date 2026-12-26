@@ -1238,6 +1238,251 @@ fn a_test_file_the_build_ignores_does_not_stand_the_harness_down() {
     std::fs::remove_dir_all(root).ok();
 }
 
+/// Go builds one program from the tests of a directory, its own and its
+/// external ones, without the files this build's tags and system leave out.
+/// What Supercov generates beside them has to be right in each build: in
+/// these layouts it did not compile, or the package was tested and nothing
+/// of it was in the run.
+#[test]
+fn every_layout_of_a_directory_s_tests_is_measured_as_go_builds_it() {
+    let Some(go) = go_binary() else {
+        common::skip("go", "no Go toolchain found");
+        return;
+    };
+    let root = temporary("layouts");
+    write(&root, "go.mod", "module example.com/app\n\ngo 1.22\n");
+    let inside = "import \"testing\"\n\nfunc TestInside(t *testing.T) {\n\tif hidden(5) != 1 {\n\t\tt.Fatal(\"no\")\n\t}\n}\n";
+    let test_main = "import (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestMain(m *testing.M) {\n\tos.Exit(m.Run())\n}\n";
+    let outside = |package: &str, uses: &str| {
+        format!(
+            "import (\n\t\"testing\"\n\n\t\"example.com/app/{package}\"\n)\n\nfunc TestOutside(t *testing.T) {{\n\tif {package}.{uses} {{\n\t\tt.Fatal(\"no\")\n\t}}\n}}\n"
+        )
+    };
+    let classify = "Classify(1) != \"positive\"";
+    let layouts = [
+        // Both kinds of test in one directory.
+        ("both", "lib_test.go", format!("package both\n\n{inside}")),
+        (
+            "both",
+            "ext_test.go",
+            format!("package both_test\n\n{}", outside("both", classify)),
+        ),
+        // `export_test.go`, which holds no test and shows the external ones
+        // what is not exported.
+        (
+            "export",
+            "export_test.go",
+            "package export\n\nvar Hidden = hidden\n".into(),
+        ),
+        (
+            "export",
+            "ext_test.go",
+            format!(
+                "package export_test\n\n{}",
+                outside("export", "Hidden(5) != 1")
+            ),
+        ),
+        // The external tests' TestMain is the whole program's.
+        (
+            "extmain",
+            "lib_test.go",
+            format!("package extmain\n\n{inside}"),
+        ),
+        (
+            "extmain",
+            "main_test.go",
+            format!("package extmain_test\n\n{test_main}"),
+        ),
+        // A TestMain that only a tag, or only another system, brings in.
+        (
+            "tagmain",
+            "lib_test.go",
+            format!("package tagmain\n\n{inside}"),
+        ),
+        (
+            "tagmain",
+            "main_test.go",
+            format!("//go:build integration\n\npackage tagmain\n\n{test_main}"),
+        ),
+        (
+            "osmain",
+            "lib_test.go",
+            format!("package osmain\n\n{inside}"),
+        ),
+        (
+            "osmain",
+            "main_plan9_test.go",
+            format!("package osmain\n\n{test_main}"),
+        ),
+        // All of a directory's tests behind a tag.
+        (
+            "tagged",
+            "ext_test.go",
+            format!(
+                "//go:build integration\n\npackage tagged_test\n\n{}",
+                outside("tagged", classify)
+            ),
+        ),
+        // Another package's file, which no build takes with this one's.
+        (
+            "tool",
+            "tool_test.go",
+            "//go:build tools\n\npackage main\n".into(),
+        ),
+    ];
+    for (package, file, text) in &layouts {
+        write(
+            &root,
+            &format!("{package}/lib.go"),
+            &format!(
+                "package {package}\n\nfunc Classify(n int) string {{\n\tif n > 0 {{\n\t\treturn \"positive\"\n\t}}\n\treturn \"non-positive\"\n}}\n\nfunc hidden(n int) int {{\n\tif n > 3 {{\n\t\treturn 1\n\t}}\n\treturn 2\n}}\n"
+            ),
+        );
+        write(&root, &format!("{package}/{file}"), text);
+    }
+
+    let always = [
+        "both::TestInside",
+        "both::TestOutside",
+        "export::TestOutside",
+        "extmain::TestInside",
+        "osmain::TestInside",
+        "tagmain::TestInside",
+    ];
+    for (run_id, tags, tagged) in [
+        ("run-go-layouts", &[][..], &[][..]),
+        (
+            "run-go-layouts-tagged",
+            &["-tags", "integration"][..],
+            &["tagged::TestOutside"][..],
+        ),
+    ] {
+        let mut command = vec![go.display().to_string(), "test".into()];
+        command.extend(tags.iter().map(|word| (*word).to_owned()));
+        command.push("./...".into());
+        let request = DirectGoRunRequest {
+            root: root.to_path_buf(),
+            command,
+            run_id: run_id.into(),
+            started_at: "2026-01-01T00:00:00.000Z".into(),
+            exact_attribution: false,
+            program: None,
+        };
+        let mut diagnostics = Vec::new();
+        let result = run_direct_go(&request, &mut diagnostics).unwrap_or_else(|error| {
+            panic!(
+                "{error}\n--- diagnostics ---\n{}",
+                String::from_utf8_lossy(&diagnostics)
+            )
+        });
+        assert_eq!(result.exit_code, 0);
+        let archive = result.run_directory.join("evidence.raw.gz");
+        let mut tests = supercov_engine::evidence_archive::read_archive(&archive)
+            .expect("published archive")
+            .into_iter()
+            .filter(|entry| entry.path.ends_with("mcdc.json"))
+            .map(|entry| serde_json::from_slice::<serde_json::Value>(&entry.contents).unwrap())
+            .filter(|record| record["role"] == "test")
+            .map(|record| {
+                // Each is credited with what it ran.
+                assert_eq!(record["attribution"], "exact", "{record}");
+                assert!(record.to_string().contains("go:statement:"), "{record}");
+                record["testId"].as_str().unwrap().to_owned()
+            })
+            .collect::<Vec<_>>();
+        tests.sort();
+        let mut expected = [&always[..], tagged].concat();
+        expected.sort_unstable();
+        assert_eq!(tests, expected);
+        // Four of them are named TestInside.
+        assert_eq!(result.tests, tests.len());
+    }
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// zap checks what it does as a vendored library: a test links its own file
+/// into a GOPATH, zap beside it, and runs `go test` there. The file has to
+/// compile where nothing else of its directory is.
+#[cfg(unix)]
+#[test]
+fn a_test_file_built_away_from_its_directory_still_compiles() {
+    let Some(go) = go_binary() else {
+        common::skip("go", "no Go toolchain found");
+        return;
+    };
+    let root = temporary("alone");
+    write(&root, "go.mod", "module example.com/app\n\ngo 1.22\n");
+    write(
+        &root,
+        "lib.go",
+        "package app\n\nfunc Classify(n int) string {\n\tif n > 0 && n < 9 {\n\t\treturn \"positive\"\n\t}\n\treturn \"other\"\n}\n",
+    );
+    let test = r#"package app_test
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"example.com/app"
+)
+
+func TestClassify(t *testing.T) {
+	if app.Classify(1) != "positive" {
+		t.Fatal("no")
+	}
+}
+
+func TestVendored(t *testing.T) {
+	here, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gopath := filepath.Join(t.TempDir(), "gopath")
+	alone := filepath.Join(gopath, "src/example.com/alone")
+	vendored := filepath.Join(alone, "vendor/example.com/app")
+	if err := os.MkdirAll(filepath.Dir(vendored), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	for from, to := range map[string]string{here: vendored, filepath.Join(here, "lib_test.go"): filepath.Join(alone, "lib_test.go")} {
+		if err := os.Symlink(from, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := exec.Command("GO", "test", "-v", "-run", "TestClassify")
+	run.Dir = alone
+	run.Env = append(os.Environ(), "GO111MODULE=off", "GOPATH="+gopath)
+	if out, err := run.CombinedOutput(); err != nil || !strings.Contains(string(out), "--- PASS: TestClassify") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+"#;
+    write(
+        &root,
+        "lib_test.go",
+        &test.replace("\"GO\"", &format!("{:?}", go.display().to_string())),
+    );
+    let request = DirectGoRunRequest {
+        root: root.to_path_buf(),
+        command: vec![go.display().to_string(), "test".into(), "./...".into()],
+        run_id: "run-go-alone".into(),
+        started_at: "2026-01-01T00:00:00.000Z".into(),
+        exact_attribution: false,
+        program: None,
+    };
+    let mut diagnostics = Vec::new();
+    let result = run_direct_go(&request, &mut diagnostics).expect("the run");
+    assert_eq!(
+        (result.exit_code, result.tests),
+        (0, 2),
+        "{}",
+        String::from_utf8_lossy(&diagnostics)
+    );
+    std::fs::remove_dir_all(root).ok();
+}
+
 /// A `TestMain` in a file Supercov could not parse is still a `TestMain`.
 ///
 /// Go permits exactly one per package. Skipping an unreadable test file means
@@ -1397,6 +1642,272 @@ fn a_parallel_test_is_recorded_as_having_run_and_credited_with_nothing() {
         "{records:?}"
     );
     std::fs::remove_dir_all(root).ok();
+}
+
+/// A race the project does not have is not reported: goroutines that run one
+/// line, or evaluate one decision, at the same time write what Supercov keeps
+/// of them together, which the detector failed the test for. The project's own
+/// race still is.
+#[test]
+fn the_race_detector_reports_the_project_s_races_and_none_of_supercov_s() {
+    let Some(go) = go_binary() else {
+        common::skip("go", "no Go toolchain found");
+        return;
+    };
+    let root = temporary("race");
+    write(&root, "go.mod", "module example.com/raced\n\ngo 1.22\n");
+    write(
+        &root,
+        "sum.go",
+        r#"package raced
+
+import "sync"
+
+// Sum doubles each value in a goroutine of its own.
+func Sum(values []int) int {
+	var group sync.WaitGroup
+	var lock sync.Mutex
+	total := 0
+	for _, value := range values {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			doubled := double(value)
+			lock.Lock()
+			defer lock.Unlock()
+			total += doubled
+		}()
+	}
+	group.Wait()
+	return total
+}
+
+func double(value int) int {
+	even := value%2 == 0 && value > 2
+	if even || value < 0 {
+		return value * 2
+	}
+	return value + value
+}
+
+// Racy adds up without a lock.
+func Racy(values []int) int {
+	var group sync.WaitGroup
+	total := 0
+	for _, value := range values {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			total += value
+		}()
+	}
+	group.Wait()
+	return total
+}
+"#,
+    );
+    write(
+        &root,
+        "sum_test.go",
+        r#"package raced
+
+import (
+	"os"
+	"testing"
+)
+
+func values() []int {
+	all := make([]int, 300)
+	for at := range all {
+		all[at] = at - 20
+	}
+	return all
+}
+
+func TestSum(t *testing.T) {
+	if got := Sum(values()); got != 77700 {
+		t.Fatal(got)
+	}
+}
+
+func TestSumsBesideEachOther(t *testing.T) {
+	for _, name := range []string{"one", "two", "three"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if got := Sum(values()); got != 77700 {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
+func TestRacy(t *testing.T) {
+	if os.Getenv("RACY") == "" {
+		t.Skip("only where it is asked for")
+	}
+	Racy(values())
+}
+"#,
+    );
+    // It needs a C compiler, and some systems have no race detector.
+    let plainly = Command::new(&go)
+        .args(["test", "-count=1", "-race", "./..."])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&plainly.stderr);
+    if said.contains("-race is not supported on") {
+        eprintln!("[go] skipped: {said}");
+        return;
+    }
+    if !plainly.status.success() {
+        common::skip("go", &said);
+        return;
+    }
+    let run = |run_id: &str, program: &[&str]| {
+        let request = DirectGoRunRequest {
+            root: root.to_path_buf(),
+            command: program
+                .iter()
+                .map(|word| (*word).to_owned())
+                .chain([go.display().to_string()])
+                .chain(["test", "-race", "./..."].map(str::to_owned))
+                .collect(),
+            run_id: run_id.into(),
+            started_at: "2026-01-01T00:00:00.000Z".into(),
+            exact_attribution: false,
+            program: None,
+        };
+        let mut diagnostics = Vec::new();
+        run_direct_go(&request, &mut diagnostics).unwrap_or_else(|error| {
+            panic!(
+                "run failed: {error}\n--- diagnostics ---\n{}",
+                String::from_utf8_lossy(&diagnostics)
+            )
+        })
+    };
+    let result = run("run-go-race", &[]);
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(result.tests, 3);
+    let reached = supercov_engine::evidence_archive::read_archive(
+        &result.run_directory.join("evidence.raw.gz"),
+    )
+    .expect("published archive")
+    .into_iter()
+    .filter(|entry| entry.path.ends_with("mcdc.json"))
+    .map(|entry| String::from_utf8(entry.contents).expect("utf-8"))
+    .find(|record| record.contains("\"test\":\"TestSum\""))
+    .expect("TestSum is in the run");
+    // What the goroutines ran is recorded, their decisions' vectors too.
+    assert!(reached.contains("go:statement:"), "{reached}");
+    assert!(reached.contains("\"vectors\":[{"), "{reached}");
+    if cfg!(unix) {
+        let result = run("run-go-racy", &["env", "RACY=1"]);
+        assert_eq!(result.exit_code, 1);
+    }
+}
+
+/// A test the binary runs several times (`-count=2`, `-cpu 1,2`) is one test,
+/// with all that any of its runs reached and failed where one of them did.
+/// The run was refused: "duplicate frontend phase ID".
+#[test]
+fn a_test_run_several_times_is_one_test_with_what_every_run_reached() {
+    let Some(go) = go_binary() else {
+        common::skip("go", "no Go toolchain found");
+        return;
+    };
+    let root = temporary("repeated");
+    write(&root, "go.mod", "module example.com/again\n\ngo 1.22\n");
+    write(
+        &root,
+        "side.go",
+        "package again\n\nfunc Side(left bool) string {\n\tif left {\n\t\treturn \"left\"\n\t}\n\treturn \"right\"\n}\n\nfunc Never() int {\n\treturn 1\n}\n",
+    );
+    write(
+        &root,
+        "side_test.go",
+        r#"package again
+
+import "testing"
+
+var runs int
+
+func TestSide(t *testing.T) {
+	runs++
+	if side := Side(runs%2 == 0); side == "" {
+		t.Fatal(side)
+	}
+}
+
+func TestLastRunFails(t *testing.T) {
+	if runs == 4 && testing.Short() {
+		t.Fatal("the fourth run")
+	}
+}
+
+func TestBesideOthers(t *testing.T) {
+	t.Parallel()
+	Side(true)
+}
+
+func ExampleSide() {
+	println(Side(true))
+	// Output:
+}
+"#,
+    );
+    let run = |run_id: &str, flags: &[&str]| {
+        let request = DirectGoRunRequest {
+            root: root.to_path_buf(),
+            command: [go.display().to_string(), "test".to_owned()]
+                .into_iter()
+                .chain(flags.iter().map(|flag| (*flag).to_owned()))
+                .chain(["./...".to_owned()])
+                .collect(),
+            run_id: run_id.into(),
+            started_at: "2026-01-01T00:00:00.000Z".into(),
+            exact_attribution: false,
+            program: None,
+        };
+        let mut diagnostics = Vec::new();
+        let result = run_direct_go(&request, &mut diagnostics).unwrap_or_else(|error| {
+            panic!(
+                "run failed: {error}\n--- diagnostics ---\n{}",
+                String::from_utf8_lossy(&diagnostics)
+            )
+        });
+        let records = supercov_engine::evidence_archive::read_archive(
+            &result.run_directory.join("evidence.raw.gz"),
+        )
+        .expect("published archive")
+        .into_iter()
+        .filter(|entry| entry.path.ends_with("mcdc.json"))
+        .map(|entry| String::from_utf8(entry.contents).expect("utf-8"))
+        .collect::<Vec<_>>();
+        let named = |name: &str| {
+            let of = records
+                .iter()
+                .filter(|record| record.contains(&format!("\"test\":\"{name}\"")))
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(of.len(), 1, "{name}: {of:?}");
+            of[0].clone()
+        };
+        let statements = named("TestSide").matches("\"go:statement:").count();
+        (result, statements, named("TestLastRunFails"))
+    };
+    let (once, one_way, _) = run("run-go-once", &["-count=1"]);
+    assert_eq!((once.exit_code, once.tests), (0, 4));
+    // Each run takes the arm the one before it did not.
+    let (twice, both_ways, last) = run("run-go-twice", &["-count=2"]);
+    assert_eq!((twice.exit_code, twice.tests), (0, 4));
+    assert_eq!(both_ways, one_way + 1);
+    assert!(last.contains("\"status\":\"passed\""), "{last}");
+    // Two processor counts, twice each: the last of the four runs fails.
+    let (four, both_ways, last) = run("run-go-four", &["-count=2", "-cpu=1,2", "-short"]);
+    assert_eq!((four.exit_code, four.tests), (1, 4));
+    assert_eq!(both_ways, one_way + 1);
+    assert!(last.contains("\"status\":\"failed\""), "{last}");
 }
 
 /// Which tests a change could have reached, when nothing recorded what half of

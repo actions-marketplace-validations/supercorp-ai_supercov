@@ -85,18 +85,24 @@ jobs:
     outputs:
       projects: ${{ steps.plan.outputs.projects }}
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - id: plan
         env:
           ASKED: ${{ inputs.projects }}
         run: |
-          all="rust-semver rust-bytes rust-serde-json rust-ripgrep python-click python-h11 python-jinja go-cobra go-gin ruby-rack ruby-liquid jvm-gson jvm-commons-cli js-ufo js-commander-jest js-commander-node js-express"
-          echo "projects=$(printf '%s\n' ${ASKED:-$all} | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
+          echo "projects=$(printf '%s\n' ${ASKED:-$(node scripts/speed/languages.mjs --projects)} | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
 
   measure:
     needs: [build, plan]
     name: ${{ matrix.project }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    env:
+      # As whoever edits and tests again has it: the toolchain action turns
+      # it off where nothing is said.
+      CARGO_INCREMENTAL: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -145,6 +151,7 @@ jobs:
           SPEED_NATIVE: "1"
           SPEED_ROUNDS: ${{ inputs.rounds || '3' }}
           SPEED_DIAGNOSE: ${{ inputs.diagnose }}
+          SUPERCOV_PHASE_TIMING: ${{ inputs.diagnose }}
           SPEED_OUTPUT: ${{ runner.temp }}/results
           SUPERCOV_BINARIES: ${{ inputs.before_ref != '' && format('before={0}/bin/before,', runner.temp) || '' }}supercov=${{ runner.temp }}/bin/supercov
         run: |
