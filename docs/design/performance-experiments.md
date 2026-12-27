@@ -151,6 +151,10 @@ Where the time goes:
 | The same, written out by the measured process | Ruby 3.4+ refuses to write out what it compiles with Coverage on, and the program's `Warning.warn` had to be watched | Dropped for a program of its own after the tests |
 | Decisions recorded once per test, no allocation per condition (#367) | rack 2.25× → 1.98× | Kept |
 | Batch decision records | A test whose process ended mid-test lost its decisions | Dropped (inexact) |
+| A probe reads its slot of an array (`P0[3] \|\| (P0[3] = $hits << 3; true)`) where it stored into a Hash each time; one binary record a phase, its numbers packed by Ruby in C; an open evaluation as one integer | The test process of i18n above a plain one: 2,625 → 1,626 million instructions, its evidence 4.4 → 2.5 MB. On Linux after an edit, 15 paired rounds: i18n 1.28 → 1.12 s, liquid 0.94 → 0.91, money 0.43 → 0.42. Every answer and every record of the evidence the same | Kept |
+| The same through a method (projects that start a Ractor), finding the block and the slot of a number there | csv 0.83 → 0.93 s: test-unit loads power_assert, which redefines `>>`, `&` and `[]`, so each of the four operators cost a call | One Hash read instead: 10% fewer instructions than before |
+| A file's numbers start at a multiple of 16,384, by its length in steps of 1 KB | One edit had moved the numbers of every file after it, so 44 of i18n's 46 kept files were compiled again | Kept |
+| The recorder itself loaded as Ruby compiled it | 2.5 ms of a process | Not done |
 
 ### Python
 
@@ -184,6 +188,7 @@ On small suites (jinja, cobra, rack) this fixed cost is what keeps Go, Python an
 | Merged run's index built after the archive is written, entries dropped as parsed | merge + first query 35.8 → 25.6 s, peak 8.2 → 11.0 GB | Dropped: memory |
 | Merge writes its parts side by side on threads | part of the 7.8 → 5.2 s | Dropped: a part that cannot be kept must fail the merge, and test faults are per thread; parts are written one after another |
 | All-tests and passing-tests views built side by side when an index is rebuilt | not tried | Dropped: the rebuild holds one view at a time on purpose (+1 view of memory) |
+| A run's index holds one view: the passed and the failed results' are built when a question asks for them; lists of the same ids stored once; ids put in order by where they stand, not sorted; what a view relates built side by side | The first question after a run, 15 paired rounds on Linux: jsoup 1,382 → 588 ms, jinja 1,458 → 707, Hono 994 → 551, gson 603 → 283, click 625 → 326, commander on `node --test` 561 → 312, markdown-it 474 → 376, Express 192 → 159, urfave/cli 159 → 124, gin 151 → 91, semver 63 → 56. The index is 7–40% smaller. 45 questions of 11 runs in each view: no answer differs | Kept |
 
 | Records of a JavaScript run checked as they are read, not built into values first; the archive packed in pieces on several threads and hashed as it is written; the run stored on several threads at once, and its copy cleared beside that (#913) | With the next row, 15 paired rounds: ufo 1.78 → 1.70 s unchanged and 1.75 → 1.64 s after an edit, Express 3.00 → 2.88 and 3.01 → 2.88 s, commander on `node --test` 5.78 → 5.62 and 5.78 → 5.59 s, on Jest 4.76 → 4.66 and 4.86 → 4.66 s; faster in 13 to 15 rounds of each. Every language's run is archived and stored this way | Kept |
 | Before the tests of a JavaScript run: one read of the project's files for its digests, its copy, its instrumented sources and its manifest, and the copy made, linked and filled on several threads (#913) | See above. Outside the command, time on Linux went 78 → 54 ms on Express, 43 → 23 ms on ufo (two machines each) | Kept |
