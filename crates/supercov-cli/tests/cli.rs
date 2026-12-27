@@ -2258,14 +2258,6 @@ fn a_test_command_whose_separator_was_lost_is_measured() {
 /// a directory (`path/`).
 #[test]
 fn supercov_test_reads_the_test_command_from_the_projects_files() {
-    let maven = if cfg!(windows) { "mvnw.cmd" } else { "./mvnw" };
-    let gradle = if cfg!(windows) {
-        "gradlew.bat"
-    } else {
-        "./gradlew"
-    };
-    let maven_test = format!("{maven} test");
-    let gradle_test = format!("{gradle} test");
     // A case: what it is, its files, and the command and reason chosen, or
     // the refusal.
     type Case<'a> = (&'a str, Vec<&'a str>, Result<(&'a str, &'a str), &'a str>);
@@ -2391,7 +2383,7 @@ fn supercov_test_reads_the_test_command_from_the_projects_files() {
         (
             "Maven's wrapper",
             vec!["pom.xml", "mvnw", "mvnw.cmd"],
-            Ok((maven_test.as_str(), "the Maven wrapper")),
+            Ok(("./mvnw test", "the Maven wrapper")),
         ),
         (
             "Gradle",
@@ -2401,10 +2393,7 @@ fn supercov_test_reads_the_test_command_from_the_projects_files() {
         (
             "Gradle's wrapper, settings alone",
             vec!["settings.gradle", "gradlew", "gradlew.bat"],
-            Ok((
-                gradle_test.as_str(),
-                "settings.gradle and the Gradle wrapper",
-            )),
+            Ok(("./gradlew test", "settings.gradle and the Gradle wrapper")),
         ),
         (
             "Maven and Gradle",
@@ -2775,6 +2764,53 @@ fn supercov_test_measures_the_command_it_found() {
             .succeeds()
             .contains("npx supercov test")
     );
+}
+
+/// Where a Gradle or Maven project keeps its wrapper, `supercov test` starts
+/// it: the shell script, or on Windows the batch file beside it. The wrapper
+/// here says what it was given and stops, as a build that fails early does.
+#[test]
+fn supercov_test_starts_the_projects_wrapper() {
+    for (build, script, batch) in [
+        ("settings.gradle", "gradlew", "gradlew.bat"),
+        ("pom.xml", "mvnw", "mvnw.cmd"),
+    ] {
+        let project = Project::empty("supercov-test-wrapper");
+        project.write(
+            build,
+            if build == "pom.xml" {
+                "<project></project>\n"
+            } else {
+                ""
+            },
+        );
+        project.write(
+            "src/main/java/w/W.java",
+            "package w;\n\npublic class W {\n    public static int twice(int n) {\n        return n * 2;\n    }\n}\n",
+        );
+        project.write(
+            "src/test/java/w/WTest.java",
+            "package w;\n\nimport static org.junit.jupiter.api.Assertions.assertEquals;\n\nimport org.junit.jupiter.api.Test;\n\nclass WTest {\n    @Test\n    void doubles() {\n        assertEquals(4, W.twice(2));\n    }\n}\n",
+        );
+        let shell = "#!/bin/sh\necho \"wrapper given: $*\"\nexit 3\n";
+        #[cfg(unix)]
+        project.write_script(script, shell);
+        #[cfg(not(unix))]
+        project.write(script, shell);
+        project.write(
+            batch,
+            "@echo off\r\necho wrapper given: %*\r\nexit /b 3\r\n",
+        );
+        project.git(&["init", "-q"]);
+
+        let ran = project.supercov(&["test", "--", "--offline"]);
+        let output = format!("{}{}", ran.stdout(), ran.stderr());
+        contains_all(
+            &output,
+            &["wrapper given: test --offline", "the command exited 3"],
+        );
+        assert_ne!(ran.code(), 0, "{output}");
+    }
 }
 
 /// With no run and no command given, `supercov mutants` measures what
@@ -5472,6 +5508,22 @@ fn the_harness_commands_refuse_input_they_cannot_read() {
             "{request}"
         );
     }
+    // Minimizing reads the run's evidence itself.
+    std::fs::write(&input, query(&run, "minimize", None)).unwrap();
+    let unread = project.supercov_with(
+        &["__query-stored-run"],
+        &[
+            ("SUPERCOV_INTERNAL_INPUT_FILE", input_path),
+            (
+                "SUPERCOV_TEST_FAULT",
+                "fs.read_from#evidence-archive.read.read-from",
+            ),
+        ],
+    );
+    assert!(
+        unread.exits(2).contains("invalid coverage archive"),
+        "a run's evidence that cannot be read"
+    );
     // Each of the two indexes a stored diff opens, refused: the older run's,
     // then the newer's. Before each, the inventory opens one and reads past
     // it, so they are the second and fourth opens.
@@ -6420,9 +6472,15 @@ fn printed_commands_name_the_way_supercov_was_started() {
     let run = project.measure(&[]);
     let root = project.root.to_string_lossy().into_owned();
     // The PyPI, Ruby and Rust packages run the binary itself; npm sets the
-    // package root; the Go and Composer launchers say so.
+    // package root; the Go, Composer, NuGet and pub.dev launchers say so, and the Gradle and
+    // Maven plugins give the command.
     for (env, command) in [
         (vec![], "supercov"),
+        (vec![("SUPERCOV_LAUNCHER", "")], "supercov"),
+        (
+            vec![("SUPERCOV_LAUNCHER", "'/a cache/supercov'")],
+            "'/a cache/supercov'",
+        ),
         (
             vec![("SUPERCOV_PACKAGE_ROOT", root.as_str())],
             "npx supercov",
@@ -6435,6 +6493,8 @@ fn printed_commands_name_the_way_supercov_was_started() {
             vec![("SUPERCOV_LAUNCHER", "composer")],
             "vendor/bin/supercov",
         ),
+        (vec![("SUPERCOV_LAUNCHER", "dotnet")], "dotnet supercov"),
+        (vec![("SUPERCOV_LAUNCHER", "dart")], "dart run supercov"),
     ] {
         let summary = project.supercov_with(&["runs", "latest"], &env).succeeds();
         assert!(
@@ -9598,15 +9658,32 @@ fn server_logs(project: &Project, run: &str) -> Vec<(String, serde_json::Value)>
         .collect()
 }
 
-/// How many times each type of probe is in a log's numbers.
+/// The numbers of a log's text, in base 32: a digit up to `B` is a number's
+/// last.
+fn logged_numbers(log: &serde_json::Value) -> Vec<usize> {
+    let text = log["ids"].as_str().unwrap().as_bytes();
+    let numbers = text.split_inclusive(|byte| *byte <= b'B').map(|digits| {
+        digits.iter().rev().fold(0, |number, byte| {
+            let first = if *byte <= b'B' { b'#' } else { b']' };
+            32 * number + usize::from(byte - first)
+        })
+    });
+    numbers.collect()
+}
+
+/// How many times each type of probe is in a log.
 fn logged_types(log: &serde_json::Value) -> std::collections::BTreeMap<String, usize> {
     let mut types = std::collections::BTreeMap::new();
-    for id in log["ids"].as_array().unwrap() {
-        let id = id.as_u64().unwrap() as usize;
-        let own = &log["probes"][id / 4]["type"];
-        let named = ["hit", "logical", "decision"].get(id % 4).copied();
+    let mut numbers = logged_numbers(log).into_iter();
+    while let Some(number) = numbers.next() {
+        let own = &log["probes"][number / 4]["type"];
+        let named = ["hit", "logical", "decision"].get(number % 4).copied();
         let kind = named.unwrap_or_else(|| own.as_str().unwrap());
         *types.entry(kind.to_owned()).or_default() += 1;
+        // Which vector of the decision it is.
+        if kind == "decision" && number % 4 == 2 {
+            numbers.next();
+        }
     }
     types
 }
@@ -9743,7 +9820,7 @@ test('adds', () => {
     let [(_, log)] = &logs[..] else {
         panic!("one test's log, not {}", logs.len());
     };
-    let events = log["ids"].as_array().unwrap().len();
+    let events = logged_types(log).values().sum::<usize>();
     assert!(events > 262_144, "{events}");
     // Publication uses the already parsed records. Make the CLI read the
     // archive itself, including both repeated probes and the single final
@@ -10463,6 +10540,154 @@ fn vitest_loads_each_configuration_by_the_loader_the_command_names() {
         );
         let summary = project.supercov(&["runs", "latest", "--json"]).json();
         assert_eq!(summary["data"]["tests"], 2, "{summary}");
+    }
+}
+
+/// The packages of a repository, each with its runner started in its own
+/// directory, as `npm test --workspaces` does: two tests of one name in files
+/// of one name are two tests, each a mutant's own judge, and a package's
+/// Vitest reads that package's configuration.
+#[cfg(unix)]
+#[test]
+fn each_package_s_runner_runs_as_its_own_and_its_tests_are_told_apart() {
+    let root = r#"{ "name": "all", "private": true, "workspaces": ["packages/*"] }"#;
+    let assert = "import assert from 'node:assert/strict';\n";
+    let hooked = |from: &str| {
+        format!("{assert}{from}\nconst equal = (_, a, b) => assert.equal(a, b);\nconst t = null;\n")
+    };
+    for (runner, command, head) in [
+        (
+            "vitest",
+            "vitest run",
+            hooked("import { test } from 'vitest';"),
+        ),
+        (
+            "jest",
+            "node --experimental-vm-modules ../../node_modules/jest/bin/jest.js",
+            hooked(""),
+        ),
+        (
+            "mocha",
+            "mocha test/*.js",
+            hooked("import { it as test } from 'mocha';"),
+        ),
+        (
+            "node",
+            "node --test test/index.test.js",
+            hooked("import { test } from 'node:test';"),
+        ),
+        (
+            "ava",
+            "ava",
+            "import test from 'ava';\nconst equal = (t, a, b) => t.is(a, b);\n".to_owned(),
+        ),
+        (
+            "playwright",
+            "playwright test",
+            hooked("import { test } from '@playwright/test';"),
+        ),
+    ] {
+        let package = |name: &str| {
+            format!(
+                r#"{{ "name": "{name}", "version": "1.0.0", "type": "module", "scripts": {{ "test": "{command}" }} }}"#
+            )
+        };
+        let source = |name: &str| {
+            format!(
+                "export function pick(x) {{\n  if (x > 1 && x < 9) return '{name}';\n  return 'no';\n}}\n"
+            )
+        };
+        let args = if runner == "ava" { "t" } else { "" };
+        let test = |given: u32, wanted: &str, more: &str| {
+            format!(
+                "{head}import {{ pick }} from '../src/index.js';\ntest('picks', ({args}) => {{ equal(t, pick({given}), '{wanted}'); {more} }});\n"
+            )
+        };
+        let own = if ["vitest", "playwright"].contains(&runner) {
+            "equal(t, process.env.CONFIGURED, 'a');"
+        } else {
+            ""
+        };
+        let project = linked_project(
+            &format!("packages-{runner}"),
+            &[
+                ("package.json", root),
+                (
+                    "vitest.config.js",
+                    "export default { test: { env: { CONFIGURED: 'root' } } };\n",
+                ),
+                ("packages/a/package.json", &package("a")),
+                (
+                    "packages/a/vitest.config.js",
+                    "export default { test: { env: { CONFIGURED: 'a' } } };\n",
+                ),
+                (
+                    "packages/a/playwright.config.js",
+                    "process.env.CONFIGURED = 'a';\nexport default { testDir: 'test' };\n",
+                ),
+                ("packages/a/src/index.js", &source("a")),
+                ("packages/a/test/index.test.js", &test(5, "a", own)),
+                ("packages/b/package.json", &package("b")),
+                ("packages/b/src/index.js", &source("b")),
+                ("packages/b/test/index.test.js", &test(20, "no", "")),
+            ],
+        );
+        let command = ["npm", "test", "--workspaces"];
+        passes_plainly(&project, &command);
+        project
+            .supercov(&[&["--"], &command[..]].concat())
+            .succeeds();
+        let summary = project.supercov(&["runs", "latest", "--json"]).json();
+        assert_eq!(summary["data"]["tests"], 2, "{runner}: {summary}");
+        if runner == "playwright" {
+            // From the project's root, the configuration a command names.
+            for named in ["packages/a", "packages/a/playwright.config.js"] {
+                let command = ["npx", "playwright", "test", "--config", named];
+                project
+                    .supercov(&[&["--"], &command[..]].concat())
+                    .succeeds();
+                let summary = project.supercov(&["runs", "latest", "--json"]).json();
+                assert_eq!(summary["data"]["tests"], 1, "{named}: {summary}");
+            }
+            project
+                .supercov(&[&["--"], &command[..]].concat())
+                .succeeds();
+        }
+        let judged = project.supercov(&["runs", "latest", "mutants", "test", "--json"]);
+        let said = judged.stderr();
+        let summary = judged.json()["summary"].clone();
+        assert_eq!(summary["error"], 0, "{runner}: {summary}\n{said}");
+        let listed = project
+            .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+            .json();
+        let status = |package: &str, replacement: &str| {
+            listed["data"]["mutants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|mutant| {
+                    mutant["file"] == format!("packages/{package}/src/index.js")
+                        && mutant["replacement"] == replacement
+                })
+                .unwrap_or_else(|| panic!("no {replacement} in {listed}"))["strong"]["status"]
+                .clone()
+        };
+        // Only the package's own test can tell.
+        for (replacement, a, b) in [
+            ("x <= 1", "killed", "survived"),
+            ("x > 1 || x < 9", "survived", "killed"),
+        ] {
+            assert_eq!(
+                status("a", replacement),
+                a,
+                "{runner}: {replacement}: {listed}"
+            );
+            assert_eq!(
+                status("b", replacement),
+                b,
+                "{runner}: {replacement}: {listed}"
+            );
+        }
     }
 }
 
@@ -22486,8 +22711,11 @@ fn a_failing_system_call_while_starting_a_command_is_named_or_retried() {
     };
     let project = Project::cart("start-faults");
     let run = |fault: &str| {
-        let output =
-            project.supercov_with(&["--", "node", "--test"], &[("SUPERCOV_TEST_FAULT", fault)]);
+        let output = project.supercov_with(
+            // An option that keeps it from being started early.
+            &["--", "node", "--stack-trace-limit=20", "--test"],
+            &[("SUPERCOV_TEST_FAULT", fault)],
+        );
         reached(fault, &output.stderr());
         output
     };
@@ -24009,8 +24237,10 @@ fn a_ruby_run_whose_own_step_fails_says_so() {
             "fs.file_type@1",
             "fs.read@4",
             "fs.read_dir@5",
-            "fs.symlink_metadata@11",
-            "fs.open@3",
+            // What was read while the suite ran is read again where that
+            // fails: only the second failure is the run's.
+            "fs.symlink_metadata#ruby-evidence.read-evidence-directory.metadata=2",
+            "fs.open#ruby-evidence.read-evidence-directory.open=2",
             // The lock and recovery, the inputs digested and captured, the
             // archive's directory, the trash.
             "fs.create_dir_all@1",
@@ -25003,6 +25233,32 @@ fn a_run_that_cannot_replace_the_last_copy_says_so() {
         assert!(stderr.contains("injected fault at fs"), "{fault}: {stderr}");
         project.supercov(&["--", "node", "--test"]).succeeds();
     }
+}
+
+/// A last copy that cannot be moved aside, as on Windows one a process has a
+/// file open in, is renewed where it is, and the run measures the project as
+/// it is now.
+#[test]
+fn a_run_whose_last_copy_cannot_be_moved_renews_it_where_it_is() {
+    let project = Project::cart("open-copy");
+    let measured = |env: &[(&str, &str)]| {
+        let ran = project.supercov_with(&["--", "node", "--test"], env);
+        ran.succeeds();
+        let run = project.supercov(&["runs", "latest", "--json"]).json();
+        (ran.stderr(), run["data"]["coverage"].clone())
+    };
+    measured(&[]);
+    project.write(
+        "src/unused.js",
+        "export const unused = () => {\n  return 1;\n};\n",
+    );
+    // Not allowed, by the system's number for it.
+    let refused = if cfg!(windows) { 5 } else { 13 };
+    let fault = format!("fs.rename:{refused}#workspace.rename");
+    let (stderr, coverage) = measured(&[("SUPERCOV_TEST_FAULT", &fault)]);
+    assert!(fired_at(&stderr, "workspace.rename"), "{stderr}");
+    let (_, expected) = measured(&[]);
+    assert_eq!(coverage, expected, "{stderr}");
 }
 
 /// A JavaScript run's own records -- the abandoned runs recovered, the run's
@@ -28380,6 +28636,10 @@ fn a_title_that_is_no_whole_text_loses_no_run() {
             .supercov(&["runs", "latest", "test", title])
             .succeeds();
         contains_all(&ran, &[title, "outcome passed", "/fee."]);
+        // unittest's mutants need `fork`, which Windows has not.
+        if cfg!(windows) && command[0] == "python3" {
+            continue;
+        }
         let judged = project
             .supercov(&[&["mutants", "--"], command].concat())
             .succeeds();
@@ -29621,7 +29881,7 @@ import path from "node:path";
 test("writes a worker record", () => {
   const directory = path.join(process.env.SUPERCOV_SERVER_EVIDENCE_ROOT, process.env.SUPERCOV_RUN_ID);
   fs.mkdirSync(directory, { recursive: true });
-  const log = { modules: [], probes: [], contexts: [], marks: [], ids: [] };
+  const log = { modules: "", probes: [], contexts: [], marks: [], ids: "" };
   const record = { test: "empty worker", testId: "vitest:empty", status: "passed", runtime: [{ log }] };
   fs.writeFileSync(path.join(directory, "empty.mcdc.jsonl"), JSON.stringify(record) + "\n");
 });
@@ -31095,6 +31355,88 @@ fn a_copied_source_that_cannot_be_pruned_stays_in_the_copy() {
             "fs.rename#workspace.prune-cached-workspace-sources.remove-scratch-tree-deferred"
         ) > 0
     );
+}
+
+/// Where the project has a copy already, a Node command's process starts
+/// while the new one is made and waits for it. The program is told nothing of
+/// it: it runs in the new copy, with the settings and options of any other.
+#[cfg(unix)]
+#[test]
+fn a_node_command_starts_while_its_copy_is_made() {
+    let project = Project::cart("early start");
+    let tools = Project::empty("early start tools");
+    tools.write_script(
+        "seen",
+        r#"#!/usr/bin/env node
+const { readFileSync } = require("node:fs");
+console.log("seen=" + JSON.stringify({
+    early: process[Symbol.for("supercov.wait")] !== undefined,
+    arguments: process.argv.slice(2),
+    directory: process.cwd(),
+    environment: Object.keys(process.env).filter((name) => !/^SUPERCOV_(SUPERVISED|TEST_FAULT)/.test(name)).sort(),
+    options: process.env.NODE_OPTIONS,
+    preloads: process._preload_modules,
+    flags: process.execArgv,
+    text: readFileSync("note.txt", "utf8"),
+}));
+"#,
+    );
+    let path = format!(
+        "{}:{}",
+        tools.root.display(),
+        std::env::var("PATH").unwrap()
+    );
+    let seen = |variables: &[(&str, &str)]| {
+        let given = [&[("PATH", path.as_str())], variables].concat();
+        let ran = project.supercov_with(&["--", "seen", "a b", "--flag"], &given);
+        let said = ran.stdout();
+        let line = said.lines().find_map(|line| line.strip_prefix("seen="));
+        let line = line.unwrap_or_else(|| panic!("{said}{}", ran.stderr()));
+        let mut seen = serde_json::from_str::<serde_json::Value>(line).unwrap();
+        let early = seen["early"].take().as_bool().unwrap();
+        (early, seen)
+    };
+    project.write("note.txt", "one");
+    let (early, first) = seen(&[]);
+    assert!(!early, "the first run has no copy to start in");
+    assert_eq!(first["text"], "one");
+    // Not where the copy is replaced at the moment it is to start there.
+    let seen_early = || {
+        let mut started = std::iter::repeat_with(|| seen(&[])).take(5);
+        started.find(|(early, _)| *early).expect("an early start").1
+    };
+    let mut second = seen_early();
+    assert_eq!(second, first);
+    // It is the new copy it runs in.
+    project.write("note.txt", "two");
+    let third = seen_early();
+    second["text"] = "two".into();
+    assert_eq!(third, second);
+    // Node reads options of the shell's before it could wait.
+    let (early, optioned) = seen(&[("NODE_OPTIONS", "--no-warnings")]);
+    assert!(!early);
+    assert_eq!(optioned["text"], "two");
+    // Its settings may be more than a pipe holds, or its program another once
+    // the launchers of source tools are on PATH: it is started then.
+    for fault in ["early-pipe", "early-program"] {
+        let (early, again) = seen(&[("SUPERCOV_TEST_FAULT", fault)]);
+        assert!(!early, "{fault}");
+        assert_eq!(again, third, "{fault}");
+    }
+    // Without the file it would wait in, it is started when all is ready.
+    let wait = project.root.join(".supercov/workspaces/wait.cjs");
+    std::fs::remove_file(&wait).unwrap();
+    let fault = "fs.rename#javascript-run.start-early.wait";
+    let (early, again) = seen(&[("SUPERCOV_TEST_FAULT", fault)]);
+    assert!(!early && !wait.exists());
+    assert_eq!(again, third);
+    // A run that fails before its command leaves no process waiting.
+    let failed = project.supercov_with(
+        &["--", "seen"],
+        &[("PATH", &path), ("SUPERCOV_SOURCE_ROOTS", "nowhere")],
+    );
+    assert_eq!(failed.code(), 1, "{}", failed.stderr());
+    assert!(!failed.stdout().contains("seen="), "{}", failed.stdout());
 }
 
 /// Modern Node copies NODE_OPTIONS onto test workers' command lines. Programs
@@ -41029,6 +41371,90 @@ fn a_ruby_mutant_a_test_calls_millions_of_times_is_judged_not_timed_out() {
     assert_eq!(judged["strong"]["status"], "killed", "{judged}\n{said}");
 }
 
+/// Ruby tests that write files of the project run in a copy of it for each
+/// worker, whose files are put back after every mutant (Python's are in
+/// `python_mutation.rs`): beside each other, or after a test that failed and
+/// left its files, each found another's and failed. Mutants no test caught
+/// were `killed`, and those one caught `survived`, their tests failing
+/// without them too. Tests that share more than files run one at a time in
+/// one copy, and those that fail in a copy in the project.
+#[cfg(unix)]
+#[test]
+fn ruby_mutants_whose_tests_share_a_file_are_judged_apart() {
+    let Some(ruby) = ruby() else {
+        return;
+    };
+    let shared = std::env::temp_dir().join(format!("supercov-shared-ruby-{}", std::process::id()));
+    let beside = format!(
+        "    Dir.mkdir('{0}')\n    sleep 0.5\n    Dir.rmdir('{0}')\n",
+        shared.display()
+    );
+    for (label, first, expected) in [
+        ("apart", "", "mutants run in copies of it"),
+        ("beside", beside.as_str(), "4 copies at once could not run"),
+        (
+            "in-place",
+            "    assert File.directory?('.git')\n",
+            "run one at a time in the project",
+        ),
+    ] {
+        let project = Project::empty(&format!("ruby-strong-shared-{label}"));
+        project.write(
+            "lib/store.rb",
+            "class Store\n  def name\n    1\n  end\n\n  def scale(value)\n    return value * 2 if value > 100\n\n    value - 3\n  end\nend\n",
+        );
+        project.write("notes.txt", "kept");
+        project.write("run.log", "one\n");
+        // In the project itself a failed test's files stay: it leaves none.
+        let body = if label == "in-place" {
+            "    File.write('out.txt', '')\n    File.unlink('out.txt')\n    assert_equal 1, Store.new.name\n"
+        } else {
+            "    assert_equal 'kept', File.read('notes.txt')\n    Dir.mkdir('out')\n    File.rename('notes.txt', 'out/notes.txt')\n    File.unlink('notes.lnk')\n    File.write('out/a.txt', 'hello')\n    [120, 10].each { |value| Store.new.scale(value) }\n    sleep 0.02\n    assert_equal 'hello', File.read('out/a.txt')\n    assert_equal 1, Store.new.name\n    File.unlink('out/a.txt')\n    File.rename('out/notes.txt', 'notes.txt')\n    File.symlink('notes.txt', 'notes.lnk')\n    Dir.rmdir('out')\n"
+        };
+        project.write(
+            "test/store_test.rb",
+            &format!(
+                "require 'minitest/autorun'\nrequire 'store'\n\nclass StoreTest < Minitest::Test\n  def test_saves\n{first}    File.write('run.log', \"two\\n\", mode: 'a')\n{body}  end\nend\n"
+            ),
+        );
+        std::os::unix::fs::symlink("notes.txt", project.root.join("notes.lnk")).unwrap();
+        project.git(&["init", "-q"]);
+        project.commit("fixture");
+        project
+            .supercov(&["--", ruby.as_str(), "-Ilib", "test/store_test.rb"])
+            .succeeds();
+        let ran = project
+            .supercov_command(&["runs", "latest", "mutants", "test", "--json"])
+            .env("SUPERCOV_STRONG_JOBS", "4")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ran.stderr);
+        let strong = project
+            .supercov(&["runs", "latest", "mutants", "--json", "--limit", "500"])
+            .json();
+        let mutants = strong["data"]["mutants"].as_array().unwrap();
+        let mut killed = 0;
+        for mutant in mutants {
+            let line = mutant["id"].as_str().unwrap().split(':').nth(1).unwrap();
+            let status = mutant["strong"]["status"].as_str();
+            if line.parse::<usize>().unwrap() < 5 {
+                killed += usize::from(status == Some("killed"));
+                assert_ne!(status, Some("survived"), "{label}: {mutant}\n{said}");
+            } else if status == Some("killed") {
+                // What raises fails the test that calls it.
+                let raises = ["raise", "nil", "self", "super"]
+                    .iter()
+                    .any(|word| mutant["id"].as_str().unwrap().contains(word));
+                assert!(raises, "{label}: {mutant}\n{said}");
+            }
+        }
+        assert!(killed > 0, "{label}: {strong}\n{said}");
+        assert!(said.contains(expected), "{label}: {said}");
+        assert_eq!(project.read("notes.txt"), "kept");
+        assert!(!project.root.join("out").exists(), "{label}");
+    }
+}
+
 /// A Ruby mutant whose tests ran past their time only because other
 /// mutants' tests ran beside them is run again alone before it is a
 /// timeout. Here each mutant's test waits on a lock the others hold for
@@ -41345,7 +41771,7 @@ fn a_ruby_rerun_without_the_mutant_is_held_to_its_limit() {
     // measured before it does not.
     project.write(
         "test/slow_test.rb",
-        "require 'minitest/autorun'\nrequire 'slow'\n\nclass SlowTest < Minitest::Test\n  def test_ready\n    if ENV['SUPERCOV_STRONG_SWITCHES_ONLY']\n      marker = File.expand_path('../seen', __dir__)\n      sleep if File.exist?(marker)\n      File.write(marker, '')\n    end\n    assert Slow.new.ready?\n  end\nend\n",
+        "require 'minitest/autorun'\nrequire 'slow'\n\nclass SlowTest < Minitest::Test\n  def test_ready\n    if ENV['SUPERCOV_STRONG_SWITCHES_ONLY']\n      marker = File.expand_path('../.supercov/seen', __dir__)\n      sleep if File.exist?(marker)\n      File.write(marker, '')\n    end\n    assert Slow.new.ready?\n  end\nend\n",
     );
     project.git(&["init", "-q"]);
     project.commit("fixture");
@@ -41381,6 +41807,42 @@ fn a_ruby_rerun_without_the_mutant_is_held_to_its_limit() {
         "{took:?} for {} mutant(s)",
         mutants.len()
     );
+}
+
+/// Tests that wait for ever once they have run, for what they left in the
+/// project, hold neither the copies nor the project after them: no mutant is
+/// judged.
+#[cfg(unix)]
+#[test]
+fn ruby_tests_that_hang_on_what_they_left_do_not_hold_the_pass() {
+    let Some(ruby) = ruby() else {
+        return;
+    };
+    let project = Project::empty("ruby-strong-left-marker");
+    project.write(
+        "lib/slow.rb",
+        "class Slow\n  def ready?\n    true\n  end\nend\n",
+    );
+    project.write(
+        "test/slow_test.rb",
+        "require 'minitest/autorun'\nrequire 'slow'\n\nclass SlowTest < Minitest::Test\n  def test_ready\n    if ENV['SUPERCOV_STRONG_SWITCHES_ONLY']\n      sleep if File.exist?('seen')\n      File.write('seen', '')\n    end\n    assert Slow.new.ready?\n  end\nend\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let ran = project.supercov(&[
+        "mutants",
+        "--json",
+        "--",
+        &ruby,
+        "-Ilib",
+        "test/slow_test.rb",
+    ]);
+    let said = ran.stderr();
+    assert!(said.contains("in the project (seen)"), "{said}");
+    assert!(said.contains("one at a time in the project"), "{said}");
+    let summary = ran.json()["summary"].clone();
+    assert_eq!(summary["killed"], 0, "{summary}\n{said}");
+    assert_ne!(summary["error"], 0, "{summary}\n{said}");
 }
 
 /// test-unit, the runner bundled with Ruby, runs a strong pass as Minitest

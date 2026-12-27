@@ -163,7 +163,7 @@ impl std::fmt::Display for SupervisionError {
 
 impl std::error::Error for SupervisionError {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct CommandSpec {
     pub program: OsString,
     pub arguments: Vec<OsString>,
@@ -185,7 +185,7 @@ pub struct CommandSpec {
 
 /// How what a command prints names the project where it named Supercov's
 /// copy.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct ConsoleNames {
     /// Each spelling of the copy's directory with the project's, longest
     /// first.
@@ -193,9 +193,56 @@ pub struct ConsoleNames {
     /// How a tool that names a file from where it runs reaches the project
     /// from the copy: `../../../../`.
     pub up_to_the_project: Option<String>,
+    /// Keeps the lines the caller reads itself, as the command printed them.
+    pub heard: Option<HeardLines>,
+}
+
+/// The lines of a command's output its caller wants, among all it prints.
+#[derive(Debug, Clone)]
+pub struct HeardLines {
+    wanted: fn(&str) -> bool,
+    lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+/// The most lines [`HeardLines`] keeps: a suite may print without end.
+const HEARD_LIMIT: usize = 1000;
+
+impl HeardLines {
+    pub fn new(wanted: fn(&str) -> bool) -> Self {
+        Self {
+            wanted,
+            lines: std::sync::Arc::default(),
+        }
+    }
+
+    /// Keep the wanted lines of `printed`.
+    fn hear(&self, printed: &[u8]) {
+        let printed = String::from_utf8_lossy(printed);
+        let mut lines = self.lines.lock().unwrap_or_else(|error| error.into_inner());
+        let room = HEARD_LIMIT - lines.len();
+        lines.extend(
+            printed
+                .lines()
+                .filter(|line| (self.wanted)(line))
+                .take(room)
+                .map(str::to_owned),
+        );
+    }
+
+    /// What was heard, one line after another.
+    pub fn text(&self) -> String {
+        let lines = self.lines.lock().unwrap_or_else(|error| error.into_inner());
+        lines.join("\n")
+    }
 }
 
 impl ConsoleNames {
+    fn hear(&self, printed: &[u8]) {
+        if let Some(heard) = &self.heard {
+            heard.hear(printed);
+        }
+    }
+
     /// One line as the command would have printed it in the project.
     pub fn line<'a>(&self, line: &'a str) -> std::borrow::Cow<'a, str> {
         let named = crate::workspace::project_named(line, &self.places);
@@ -519,6 +566,7 @@ fn relay(
     let (ended, wait) = std::sync::mpsc::channel();
     crate::threads::background(move || {
         let mut pass = |bytes: &[u8]| -> io::Result<()> {
+            names.hear(bytes);
             match std::str::from_utf8(bytes) {
                 Ok(text) => to.write_all(names.line(text).as_bytes())?,
                 Err(_) => to.write_all(bytes)?,
@@ -585,6 +633,7 @@ fn relay_terminal(mut terminal: Terminal, names: ConsoleNames) -> std::sync::mps
             .try_clone()
             .expect("an open terminal duplicates");
         let mut pass = |bytes: &[u8]| -> io::Result<()> {
+            names.hear(bytes);
             match std::str::from_utf8(bytes) {
                 Ok(text) => to.write_all(names.line(text).as_bytes())?,
                 Err(_) => to.write_all(bytes)?,
@@ -777,18 +826,24 @@ fn has_pathext_extension(found: &Path, pathext: Option<OsString>) -> bool {
 
 #[cfg(not(windows))]
 pub(crate) fn is_program_with(program: &str, cwd: &Path, path: Option<OsString>) -> bool {
+    which(program, cwd, path.as_deref()).is_some()
+}
+
+/// The file `program` names, as [`is_program`] finds it.
+#[cfg(not(windows))]
+pub(crate) fn which(program: &str, cwd: &Path, path: Option<&OsStr>) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let executable = |candidate: &Path| {
         std::fs::metadata(candidate)
             .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
     };
     if program.is_empty() {
-        return false;
+        return None;
     }
     if program.contains('/') {
-        return executable(&cwd.join(program));
+        return Some(cwd.join(program)).filter(|named| executable(named));
     }
-    path.map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+    path.map(|path| std::env::split_paths(path).collect::<Vec<_>>())
         .unwrap_or_default()
         .iter()
         // An empty PATH entry is the working directory, as the shell reads it.
@@ -799,7 +854,7 @@ pub(crate) fn is_program_with(program: &str, cwd: &Path, path: Option<OsString>)
                 directory.join(program)
             }
         })
-        .any(|candidate| executable(&candidate))
+        .find(|candidate| executable(candidate))
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1554,7 +1609,7 @@ fn forward_windows_control(child: &Child) {
 /// completion, an unwind, or uncatchable supervisor death all close this
 /// descriptor and make the watchdog kill the command's complete process group.
 #[cfg(unix)]
-struct ParentDeathGuard {
+pub(crate) struct ParentDeathGuard {
     _writer: OwnedFd,
 }
 
@@ -1596,7 +1651,7 @@ fn parent_death_pipe() -> Result<(OwnedFd, OwnedFd), SupervisionError> {
 const WATCHDOG_ENDED: i32 = libc::ECHILD;
 
 #[cfg(unix)]
-fn spawn_contained(
+pub(crate) fn spawn_contained(
     command: &mut Command,
     program: &OsString,
     watchdog_program: Option<&Path>,
@@ -1934,7 +1989,7 @@ fn groups_apart(processes: &[ProcessSnapshot], own: i32) -> std::collections::BT
 /// apart for each command and each Supercov, so the commands of a run
 /// Supercov's own tests start keep the outer run's marker beside theirs.
 #[cfg(unix)]
-fn supervision_marker() -> String {
+pub(crate) fn supervision_marker() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("SUPERCOV_SUPERVISED_{}_{next}", std::process::id())
@@ -2123,6 +2178,9 @@ fn interrupted_at_the_keyboard(
 pub struct ProcessSupervisor {
     signals: SignalFlags,
     watchdog_program: Option<PathBuf>,
+    /// The first command's process, where it was started before all else was
+    /// ready for it.
+    early: std::sync::Mutex<Option<crate::early_start::EarlyStart>>,
 }
 
 #[cfg(unix)]
@@ -2131,6 +2189,7 @@ impl ProcessSupervisor {
         Ok(Self {
             signals: SignalFlags::install()?,
             watchdog_program: None,
+            early: Default::default(),
         })
     }
 
@@ -2152,7 +2211,46 @@ impl ProcessSupervisor {
         Ok(Self {
             signals: SignalFlags::install()?,
             watchdog_program: Some(watchdog_program),
+            early: Default::default(),
         })
+    }
+
+    /// With the process of the first command there will be.
+    pub(crate) fn with_early(self, early: Option<crate::early_start::EarlyStart>) -> Self {
+        Self {
+            early: std::sync::Mutex::new(early),
+            ..self
+        }
+    }
+
+    /// The process of `spec`, with its marker: the variable every process it
+    /// starts carries.
+    fn start(
+        &self,
+        spec: &CommandSpec,
+    ) -> Result<(Child, Option<ParentDeathGuard>, String, Relays), SupervisionError> {
+        let early = self
+            .early
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((child, guard, marker)) = early.and_then(|early| early.go_on(spec)) {
+            return Ok((child, guard, marker, Relays(Vec::new())));
+        }
+        let mut command = spec.command()?;
+        let marker = supervision_marker();
+        command.env(&marker, "1");
+        let targets = Relays::request(&mut command, spec.console.as_ref());
+        let (mut child, guard) = spawn_contained(
+            &mut command,
+            &spec.program,
+            self.watchdog_program.as_deref(),
+        )?;
+        // This process's ends of a pipe the child was given go with the
+        // command; held, the pipe would never end.
+        drop(command);
+        let relays = Relays::start(&mut child, targets, spec.console.as_ref());
+        Ok((child, guard, marker, relays))
     }
 
     pub fn supervise(
@@ -2170,19 +2268,7 @@ impl ProcessSupervisor {
                 interrupted_signal: Some(signal),
             });
         }
-        let mut command = spec.command()?;
-        let marker = supervision_marker();
-        command.env(&marker, "1");
-        let targets = Relays::request(&mut command, spec.console.as_ref());
-        let (mut child, _parent_death_guard) = spawn_contained(
-            &mut command,
-            &spec.program,
-            self.watchdog_program.as_deref(),
-        )?;
-        // This process's ends of a pipe the child was given go with the
-        // command; held, the pipe would never end.
-        drop(command);
-        let relays = Relays::start(&mut child, targets, spec.console.as_ref());
+        let (mut child, _parent_death_guard, marker, relays) = self.start(spec)?;
         let result = self.monitor(&mut child, &marker, options, writer);
         relays.finish();
         result
@@ -2619,6 +2705,7 @@ mod tests {
                 "/home/me/shop".into(),
             )],
             up_to_the_project: Some("../../../../".into()),
+            heard: None,
         };
         let printed = "# example.com/shop [example.com/shop.test]\n../../../../crypto.go:4:15: undefined: undefinedThing\n../../../../pkg/inner/inner.go:4:9: cannot use s\n\tat ../../../../../elsewhere.go:1 and a/../../../../b.go\n[ERROR] Please refer to /home/me/shop/.supercov/workspaces/workspace/shop/target/surefire-reports for the individual test results.\nlast line, with no end";
         let kept = Kept::default();
@@ -2740,6 +2827,7 @@ mod tests {
                 "/home/me/shop".into(),
             )],
             up_to_the_project: None,
+            heard: None,
         };
         // A line whose name comes in two writes, the terminal's width as the
         // command reads it, and a question that has no end of line.
@@ -4154,6 +4242,7 @@ mod console_name_tests {
         let names = ConsoleNames {
             places: Vec::new(),
             up_to_the_project: Some("../../".into()),
+            heard: None,
         };
         for (printed, shown) in [
             ("../../pkg/a.go:12: failed", "pkg/a.go:12: failed"),
@@ -4167,6 +4256,23 @@ mod console_name_tests {
         }
         let plain = ConsoleNames::default();
         assert_eq!(plain.line("../../a.go"), "../../a.go");
+    }
+
+    /// A caller hears the lines it wants, whatever their bytes, up to a
+    /// limit; one that wants none hears nothing.
+    #[test]
+    fn a_caller_hears_the_lines_it_wants() {
+        let heard = HeardLines::new(|line| line.contains("error"));
+        let names = ConsoleNames {
+            heard: Some(heard.clone()),
+            ..ConsoleNames::default()
+        };
+        names.hear(b"one error\nfine\nerror \xff\n");
+        assert_eq!(heard.text(), "one error\nerror \u{fffd}");
+        names.hear("error\n".repeat(HEARD_LIMIT).as_bytes());
+        assert_eq!(heard.text().lines().count(), HEARD_LIMIT);
+        ConsoleNames::default().hear(b"error\n");
+        assert_eq!(heard.text().lines().count(), HEARD_LIMIT);
     }
 
     #[test]

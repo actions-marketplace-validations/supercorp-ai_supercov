@@ -684,6 +684,23 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn a_command_that_tests_a_build_selects_the_cpp_frontend() {
+        for (command, expected) in [
+            ("ctest", &[FrontendLanguage::Cpp][..]),
+            ("meson test", &[FrontendLanguage::Cpp]),
+            ("cmake --build b --target test", &[FrontendLanguage::Cpp]),
+            ("cmake --build b --target check", &[FrontendLanguage::Cpp]),
+            ("cmake --build b", &[]),
+        ] {
+            let root = fixture("cpp");
+            let words = command.split(' ').map(str::to_owned);
+            let detected = detect_frontends(&root, &words.collect::<Vec<_>>());
+            assert_eq!(detected.frontends, expected, "{command}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     /// A Dart project often has a `package.json` and a `Gemfile` too, for the
     /// tools that check its commits and publish it: an opaque command runs
     /// JavaScript tests only where a script does.
@@ -727,6 +744,30 @@ mod tests {
             let command = command.iter().map(|word| (*word).to_owned());
             let detected = detect_frontends(&root, &command.collect::<Vec<_>>());
             assert_eq!(detected.frontends, expected, "{files:?}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// A Swift package has a `package.json` for the tools around it, unless a
+    /// script of it runs tests.
+    #[test]
+    fn a_swift_package_s_tools_are_no_javascript_tests() {
+        use FrontendLanguage::{JavaScript, Swift};
+        for (manifest, expected) in [
+            (r#"{"scripts":{"lint":"prettier ."}}"#, vec![Swift]),
+            (
+                r#"{"scripts":{"test":"vitest run"}}"#,
+                vec![Swift, JavaScript],
+            ),
+        ] {
+            let root = fixture("swift-with-package-json");
+            fs::write(root.join("Package.swift"), "").unwrap();
+            fs::write(root.join("package.json"), manifest).unwrap();
+            let mut found = detect_frontends(&root, &["make".into(), "test".into()]).frontends;
+            found.sort();
+            let mut expected = expected;
+            expected.sort();
+            assert_eq!(found, expected, "{manifest}");
             fs::remove_dir_all(root).unwrap();
         }
     }

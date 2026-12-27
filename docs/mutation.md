@@ -22,7 +22,7 @@ counts and verdicts can be compared with that tool's:
 | PHP | Infection 0.35.16, its default profile | Full, under PHPUnit, Pest and ParaTest |
 | Dart | The rules of `package:mutant` 0.1.0 | Full, under `dart test` and `flutter test`, on the Dart VM |
 | C, C++ | Mull 0.40.0, its default mutators, and five of Supercov's own | Full, under GoogleTest, Catch2, doctest, Boost.Test, CppUTest, Unity, `ctest` and any test program |
-| Swift | Muter 17, all eight operators | Full, under XCTest and Swift Testing with `swift test`, on Linux and macOS |
+| Swift | Muter 17, all eight operators | Full, under XCTest and Swift Testing with `swift test`, on Linux and macOS, and with `xcodebuild test` |
 
 Each language was validated against its tool on public projects (see
 [Compared with the established tools](#compared-with-the-established-tools)).
@@ -622,7 +622,7 @@ no mutants shows none of this.
 | PHP | PHPUnit 8 to 13, Pest, ParaTest, `php artisan test` |
 | Dart | `dart test`, `flutter test` |
 | C, C++ | GoogleTest, Catch2, doctest, Boost.Test, CppUTest, Unity, `ctest`, any other test program |
-| Swift | XCTest, Swift Testing; `swift test` |
+| Swift | XCTest, Swift Testing; `swift test`, `xcodebuild test` |
 
 ### JavaScript and TypeScript
 
@@ -763,6 +763,15 @@ from its start. `SUPERCOV_STRONG_WORKERS` sets how many forks run at once.
   run of them without the mutant sets the limit, so a busier machine makes
   no timeout; a loop the mutant makes endless is a `timeout` at once, past
   its hit limit.
+- **Tests that write files of the project**: when the tests' first run,
+  without a mutant, writes anywhere in the project, each worker runs your
+  command in a copy of the project, and the copy's files are put back after
+  every mutant. The pass says so, and takes one more start of your suite and
+  one more run of its tests. Where the tests fail in several copies at once
+  (they also share a port, a database or a file in `/tmp`), one copy runs the
+  mutants one at a time; where they fail in a copy alone (they need `.git`,
+  say), the project does. Tests that share only something outside the project
+  still run beside each other: set `SUPERCOV_STRONG_WORKERS=1` for those.
 - **Stopping**: `--budget` and a signal stop the pass at once, its forks
   with it, and nothing a stop cut short is judged.
 - **Skipped tests** (`pytest.mark.skip`, `skipif`, `unittest.skip`) are
@@ -949,7 +958,9 @@ often needs a process of its own, which takes longer.
 The pass runs once the suite has loaded: one fork of the loaded process per
 mutant, its candidate tests in the suite's order, through RSpec's own
 `run_specs`, Minitest's run, test-unit's mediator and Cucumber's filters, so
-suite hooks run with the mutant on.
+suite hooks run with the mutant on. `SUPERCOV_STRONG_JOBS` sets how many run
+at once. Tests that write files of the project run in a copy for each worker,
+as [Python's](#python) do.
 
 Limits: the test-unit and Cucumber drivers have run under test-unit 3.7 and
 Cucumber 12 only. A method holding syntax the port does not convert yet (a
@@ -1061,9 +1072,12 @@ start, that runs only the tests that reach it and ends at the first failure.
 
 A failure counts when the test that failed fails again by itself and the same
 tests pass without the mutant. A failure that also comes without a mutant now
-and then has to come back five times. Tests that only pass together with the
+and then has to come back five times. One that does not come back each time
+counts when it comes in three of ten tries and in none of ten without the
+mutant: what a mutant breaks can hang on the order of a `Set`. Tests that only pass together with the
 rest of their suite run with it, and tests that need everything run as your own
-command runs them.
+command runs them. A mutant is late
+when its tests are twice and are not without it.
 
 The mutants are Muter's, by its names: `RelationalOperatorReplacement` (`==` to
 `!=`, `<` to `>=`), `ConditionalBoundaryReplacement` (`<` to `<=`),
@@ -1074,15 +1088,25 @@ its index of the project cannot show to compile. Supercov needs no index: it
 builds every mutant, and what the compiler refuses is `unviable`, with what it
 said.
 
-`SUPERCOV_STRONG_WORKERS` sets how many mutants run at once. The default is half
-the processors, since most test processes keep more than one busy.
+An app, and all that runs in a simulator, takes a second and more to start. So
+for an Xcode project one start goes through many mutants: Supercov opens your
+app with the test bundle in it, and switches from one mutant to the next while
+it runs. A mutant is killed there when its tests fail with it, pass without it,
+and one of them fails with it again by itself. Any other answer could come from
+something an earlier mutant left behind, so that mutant is tried again in a
+start of its own. Code that a UI test reaches is judged by your whole command.
+
+`SUPERCOV_STRONG_WORKERS` sets how many mutants run at once; an app that is
+started for its tests takes them one by one. The default is half the processors,
+since most test processes keep more than one busy.
 
 Limits:
 
-- An Xcode project's run lists no mutants yet, and `supercov mutants` says so.
 - The first value of a stored property, a default argument, an enum's raw value
   and code at a file's top level have no mutants: no choice can be made there
   while the program runs.
+- What runs once in a process, such as a function that a `static let` calls, is
+  tried with the test that came first, and not with each that uses its value.
 - A mutant that code outside every test reached too, such as work on a dispatch
   queue, runs your whole command where the tests that reach it let it live.
 - A run records no values, so the weak report tells reached from not reached
@@ -1514,6 +1538,49 @@ what another macro is given, which it does not change: all 207 of leveldb's
 are in an `assert`. These verdicts of Mull's are from one more run that no
 time counts, with every mutant in every program: as it is timed above, it
 passes over some that the tests reach.
+
+### Swift, against Muter 17
+
+On GitHub's `ubuntu-24.04` runners (4 CPUs) with Swift 6.4.4, 2026-12-27, the
+tools taking turns on one machine for each package. A time is the median of
+three from a checkout to the last verdict, builds included
+(`.github/workflows/mutation-swift.yml`). Muter is its main branch at
+`c2125526`, because release 17 does not build on Linux:
+
+| Package | Mutants: Muter / Supercov | Joined | The same | Muter | Supercov |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| swift-log | 58 / 215 | 56 | 56 | 89.2 s | 93.6 s |
+| swift-argument-parser | 221 / 384 | 219 | 219 | 1,049.0 s | 233.3 s |
+| Vapor's utilities | 98 / 265 | 97 | 92 | 1,173.9 s | 901.9 s |
+| swift-algorithms | 16 / 922 | 12 | 12 | 74.3 s | 307.8 s |
+| swift-collections' deques | 95 / 1,237 | 18 | 18 | 657.2 s | 1,149.6 s |
+
+Read the times beside the number of mutants. Muter writes all of its mutants
+into the source, and what the compiler refuses stops its build. So that it
+could run at all, those were turned off for it first, and no time counts that:
+77 in Vapor, 817 in swift-algorithms and 979 in swift-collections. Supercov
+leaves out only what is refused, by itself. Supercov takes 4.5x less on
+swift-argument-parser and 1.3x less on Vapor, about as long on swift-log, and
+longer in all on the two where Muter runs few. For each mutant it takes less on
+all five.
+
+Joined are the mutants that both gave a verdict on, a time limit counted as
+killed. Of Muter's 95 in swift-collections, 77 are in code that an `#if` keeps
+out of the build. Muter says that they survived; Supercov does not list them.
+
+They differ on five, all in Vapor: killed for Muter, survived for Supercov.
+With only that change in the source, `swift test` passed three times of three
+for each of them. Vapor's tests crash now and then with no mutant at all, in
+three of nine plain runs. Supercov runs a test that failed again, and without
+the mutant, before it says killed. Of Muter's 98 verdicts there, 10 were not
+the same in its three runs; of Supercov's 265, 3 were not the same in four. A
+run that such a crash left with nothing to judge by was made again, for either
+tool, and is not in the times.
+
+A verdict can also differ from run to run where a test hangs on the order of a `Set`
+or a `Dictionary`, which Swift makes anew for each process. It did for one
+mutant in swift-log and one in swift-argument-parser: each was killed in three
+of Supercov's four runs.
 
 ## Cost, and turning it off
 

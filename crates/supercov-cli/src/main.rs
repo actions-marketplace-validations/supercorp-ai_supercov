@@ -584,12 +584,21 @@ pub(crate) fn refuse(command: &str, json: bool, message: String, help: &str) -> 
 }
 
 /// The command the reader used to start Supercov. The npm package sets
-/// `SUPERCOV_PACKAGE_ROOT`, the Go and Composer launchers set `SUPERCOV_LAUNCHER`,
-/// and the PyPI, Ruby and Rust packages run the binary itself as `supercov`.
+/// `SUPERCOV_PACKAGE_ROOT`, the Go, Composer, NuGet and pub.dev launchers set
+/// `SUPERCOV_LAUNCHER` to their name, and the PyPI, Ruby and Rust packages run
+/// the binary itself as `supercov`. The Gradle and Maven plugins keep the
+/// binary where no `PATH` has it, and set `SUPERCOV_LAUNCHER` to the command
+/// that runs it from there.
 pub(crate) fn launcher_command() -> &'static str {
-    match std::env::var("SUPERCOV_LAUNCHER").as_deref() {
-        Ok("go") => "go run github.com/supercorp-ai/supercov/cmd/supercov@latest",
-        Ok("composer") => "vendor/bin/supercov",
+    static GIVEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    match std::env::var("SUPERCOV_LAUNCHER") {
+        Ok(launcher) if launcher == "go" => {
+            "go run github.com/supercorp-ai/supercov/cmd/supercov@latest"
+        }
+        Ok(launcher) if launcher == "composer" => "vendor/bin/supercov",
+        Ok(launcher) if launcher == "dotnet" => "dotnet supercov",
+        Ok(launcher) if launcher == "dart" => "dart run supercov",
+        Ok(launcher) if !launcher.is_empty() => GIVEN.get_or_init(|| launcher),
         _ if std::env::var_os("SUPERCOV_PACKAGE_ROOT").is_some() => "npx supercov",
         _ => "supercov",
     }
@@ -2585,6 +2594,9 @@ fn could_not_measure(error: &str) -> ExitCode {
 fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
     let command_started = Instant::now();
     let command_ms = || command_started.elapsed().as_secs_f64() * 1000.0;
+    // Before there is another thread.
+    #[cfg(target_vendor = "apple")]
+    supercov_engine::leaks::given();
     if command.is_empty() {
         eprintln!("Usage: supercov -- <test command>");
         return ExitCode::from(2);
@@ -2927,7 +2939,8 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
         };
     }
     if detection.frontends == [supercov_engine::frontend_detection::FrontendLanguage::Cpp] {
-        let program = std::env::current_exe().and_then(fs::canonicalize);
+        // fault-site: main.cpp-program
+        let program = std::env::current_exe().and_then(|path| fs::canonicalize(path));
         let program = match program {
             Ok(program) => program,
             Err(error) => {

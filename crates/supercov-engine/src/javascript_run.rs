@@ -1,7 +1,7 @@
 //! Rust-owned JavaScript execution for the public Supercov engine.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     ffi::OsString,
     path::{Path, PathBuf},
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -677,6 +677,42 @@ fn node_cache_fits(path: &Path) -> bool {
     }
 }
 
+/// The command's process, on its way while the copy is made
+/// (`early_start.rs`).
+#[cfg(unix)]
+fn start_early(
+    request: &DirectJavascriptRunRequest,
+    root: &Path,
+    workspace: &Path,
+) -> crate::threads::Thread<Option<crate::early_start::EarlyStart>> {
+    let command = request.command.clone();
+    let watchdog = request
+        .watchdog_program
+        .clone()
+        // The project's first run has no copy yet, nor a folder for one.
+        .filter(|_| request.strong.is_none() && workspace.is_dir());
+    let wait = crate::workspace::workspace_container(root).join("wait.cjs");
+    let (project, workspace) = (root.to_owned(), workspace.to_owned());
+    crate::threads::spawn(move || {
+        crate::fault::aside(|| {
+            let watchdog = watchdog?;
+            const WAIT: &str = include_str!("../runtime-assets/javascript/wait.cjs");
+            if std::fs::read_to_string(&wait).ok().as_deref() != Some(WAIT) {
+                // fault-site: javascript-run.start-early.wait
+                crate::lifecycle::atomic_cache_write(&project, &wait, WAIT.as_bytes()).ok()?;
+            }
+            crate::early_start::EarlyStart::begin(
+                &command,
+                &workspace,
+                environment_with(BTreeMap::new()),
+                &node_options(&crate::javascript_frontend::preload(&workspace)),
+                &wait,
+                &watchdog,
+            )
+        })
+    })
+}
+
 fn node_options(preload: &Path) -> String {
     // The register import must be ABSOLUTE: node resolves a relative
     // `--import` against each child process's OWN working directory, and
@@ -829,6 +865,8 @@ fn run_javascript(
         })
     };
     let git = crate::integrity::GitBeside::of(&root);
+    #[cfg(unix)]
+    let early = start_early(request, &root, &prior_workspace);
     // Two copies' runtimes in one process, where a suite runs Supercov, keep
     // apart by this name.
     let collector_id = format!(
@@ -1424,6 +1462,8 @@ fn run_javascript(
     })?;
     let supervisor = ProcessSupervisor::new_crash_safe(watchdog_program)
         .map_err(|error| DirectJavascriptRunError::Failed(error.to_string()))?;
+    #[cfg(unix)]
+    let supervisor = supervisor.with_early(early.join().unwrap_or_else(crate::threads::rethrow));
     let mut output_baseline = None;
     let recorded = source_inputs.kept_beside_tests(&root);
     let execution = match execute_plan_with_supervisor(
@@ -3283,7 +3323,7 @@ mod tests {
             runtime: if observed {
                 vec![RuntimeSnapshot {
                     decisions: vec![],
-                    hits: vec!["h".into()],
+                    hits: vec!["h".into()].into(),
                     events: vec![],
                     logicals: vec![],
                     ..Default::default()
@@ -3790,8 +3830,9 @@ fn and_steps(script: &str) -> Option<Vec<String>> {
 
 /// What a strong pass starts: the command itself, which Vitest's and
 /// Playwright's configurations turn into their drivers, or, where a mutant's
-/// candidates ran under a runner of `JAVASCRIPT_JOB_RUNNERS`, the jobs driver with the
-/// command after `--`. It runs on Bun where the command is Bun's. A command
+/// candidates ran under a runner of `JAVASCRIPT_JOB_RUNNERS`, or under
+/// several Vitests, a package's each, which would each take the whole plan
+/// for theirs, the jobs driver with the command after `--`. It runs on Bun where the command is Bun's. A command
 /// that builds and then tests (`build_then_test`) gives the driver its build
 /// (`--build=<words as JSON>`), run once, and its tests' steps as the
 /// command.
@@ -3803,19 +3844,25 @@ fn strong_command(strong: &StrongRun, command: &[String], workspace: &Path) -> V
         return command.to_vec();
     };
     let tests = plan["tests"].as_array().cloned().unwrap_or_default();
-    let jobs = plan["mutants"]
+    let candidates = plan["mutants"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|mutant| mutant.get("decided").is_none_or(serde_json::Value::is_null))
         .flat_map(|mutant| mutant["candidates"].as_array().cloned().unwrap_or_default())
         .filter_map(|candidate| candidate["test"].as_u64())
-        .filter_map(|test| tests.get(test as usize))
-        .any(|test| {
-            crate::strong_driver::JAVASCRIPT_JOB_RUNNERS
-                .contains(&test["runner"].as_str().unwrap_or_default())
-        });
-    if !jobs {
+        .filter_map(|test| tests.get(test as usize));
+    let mut vitests = HashSet::new();
+    let mut jobs = false;
+    for test in candidates {
+        let [runner, id] = ["runner", "id"].map(|name| test[name].as_str().unwrap_or_default());
+        jobs |= crate::strong_driver::JAVASCRIPT_JOB_RUNNERS.contains(&runner);
+        if runner == "vitest" {
+            // `vitest:<package>:<id>` (provenance.cjs).
+            vitests.insert(id.rsplit_once(':').map(|(package, _)| package));
+        }
+    }
+    if !jobs && vitests.len() < 2 {
         return command.to_vec();
     }
     let on_bun = command.first().is_some_and(|program| {

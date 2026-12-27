@@ -77,6 +77,10 @@ pub mod decision_shape;
 mod dependents;
 #[cfg(unix)]
 pub mod docker_proxy;
+#[cfg(unix)]
+mod early_start;
+#[cfg(target_vendor = "apple")]
+pub use early_start::leaks;
 pub mod evidence_archive;
 pub mod fault;
 pub mod fault_fs;
@@ -91,6 +95,7 @@ pub mod go_run;
 pub mod go_strong;
 pub mod go_test_harness;
 pub mod go_tools;
+pub mod hits;
 pub mod indexed_query;
 pub mod integrity;
 pub mod interned;
@@ -117,6 +122,7 @@ pub mod jvm_project;
 pub mod jvm_run;
 pub mod jvm_schemata;
 pub mod jvm_strong;
+mod kotlin_conditions;
 mod kotlin_grammar;
 pub mod lifecycle;
 mod links;
@@ -201,6 +207,7 @@ mod stable_ids;
 #[cfg(test)]
 mod store_shapes;
 pub mod strong_anchors;
+mod strong_copies;
 pub mod strong_driver;
 mod strong_order;
 pub mod strong_plan;
@@ -232,6 +239,8 @@ pub mod workspace;
 mod xcode_build;
 #[cfg(target_os = "macos")]
 mod xcode_command;
+#[cfg(target_os = "macos")]
+mod xcode_judge;
 #[cfg(target_os = "macos")]
 mod xcode_plan;
 #[cfg(target_os = "macos")]
