@@ -31,7 +31,7 @@ npx supercov -- ctest --test-dir build
 | Java | Available | `npx supercov -- mvn test` | PIT 1.17.1's mutants |
 | Kotlin | Available | `npx supercov -- ./gradlew test` | PIT 1.17.1's mutants |
 | PHP | Available | `npx supercov -- vendor/bin/phpunit` | Infection 0.35.16's mutants |
-| C# | Available | `npx supercov -- dotnet test` | Not yet |
+| C# | Available | `npx supercov -- dotnet test` | Stryker.NET 5.2.0's mutants |
 | Dart and Flutter | Available | `npx supercov -- flutter test` | The mutants of `package:mutant` 0.1.0's rules |
 | C and C++ | Available | `npx supercov -- ctest --test-dir build` | Mull 0.40.0's mutants and more |
 | Zig | Coming soon | — | — |
@@ -1104,10 +1104,10 @@ npx supercov mutants -- vendor/bin/phpunit
 
 | Runner | Attribution | Current requirement | Mutation testing |
 | --- | --- | --- | --- |
-| xUnit 2, 3 and 4 | Exact per test, each row of a theory its own | .NET 8 SDK or newer | Not yet |
-| NUnit 3 to 5 | Exact per test, each case its own | — | Not yet |
-| MSTest 2 to 4 | Exact per test, each row of data its own | — | Not yet |
-| TUnit, another framework, or a program of your own | Aggregate: its coverage counts run-wide | — | Not yet |
+| xUnit 2, 3 and 4 | Exact per test, each row of a theory its own | .NET 8 SDK or newer | Yes, on .NET 5 or later |
+| NUnit 3 to 5 | Exact per test, each case its own | — | Yes, on .NET 5 or later |
+| MSTest 2 to 4 | Exact per test, each row of data its own | — | Yes, on .NET 5 or later |
+| TUnit, another framework, or a program of your own | Aggregate: its coverage counts run-wide | — | No |
 
 Supercov runs your own command in an isolated copy of the project, and
 compiles the C# there in the compiler's place: the same sources and options,
@@ -1207,6 +1207,28 @@ others are named in the run as measurement limits: a `const` constructor that
 branches, and a decision of more than 24 conditions, which keeps its outcome
 and has no MC/DC.
 
+What it costs, in seconds, beside the same command alone and with Dart's own
+`--coverage`: each project on one GitHub `ubuntu-latest` runner, everything
+compiled once before, 2026-12-26:
+
+| Project | Alone | Supercov | `--coverage` |
+| --- | ---: | ---: | ---: |
+| bloc | 4.6 | 4.7 | 4.9 |
+| shelf | 2.1 | 2.3 | 3.1 |
+| riverpod | 12.1 | 14.7 | 17.4 |
+| petitparser | 9.9 | 11.2 | 16.4 |
+| yaml | 4.9 | 7.1 | 5.7 |
+| markdown | 4.4 | 5.9 | 5.7 |
+| flutter_bloc | 7.2 | 7.8 | 10.7 |
+| fl_chart | 22.7 | 24.2 | 42.0 |
+| go_router | 31.5 | 33.4 | 42.1 |
+
+Of 23 projects timed this way, yaml and markdown are the two where
+`--coverage` is quicker: they spend their time in tight loops of small
+statements. Of the 16,092 lines both count in flutter_riverpod, flutter-quill
+and flame, 37 differ, where a call was skipped or a closure was made and never
+called.
+
 A few things to know:
 
 - Run `dart pub get` or `flutter pub get` once before you measure. Without it
@@ -1251,14 +1273,18 @@ and include the exact command and runner output when opening an issue.
 
 | Tests | Attribution | Current requirement | Mutation testing |
 | --- | --- | --- | --- |
-| GoogleTest 1.8 or newer | Exact per test, each parameter its own | GCC 9, Clang 14 or Apple Clang 16, or newer | Yes |
+| GoogleTest 1.8 or newer | Exact per test, each parameter its own | GCC 9, Clang 14, Apple Clang 16 or Visual Studio 2026, or newer | Yes |
 | Catch2 2 and 3 | Exact per test case; its sections count together | — | Yes |
 | doctest 2.4 or newer | Exact per test case; its subcases count together | — | Yes |
 | Unity | Exact per test | — | Yes |
 | Any other program, or a script, that `ctest` runs | Exact per `ctest` test | CMake 3.16 or newer | Yes |
 | Any other program your command runs | Exact per program | — | Yes |
 
-Linux and macOS. Windows is not supported yet.
+Linux, macOS and Windows: there with Visual Studio's `cl`, clang-cl and MinGW's
+GCC, through Ninja, `make` or CMake's Visual Studio generator. Visual Studio
+builds are of several configurations: name yours as you would without Supercov
+(`supercov -- ctest --test-dir build -C Debug`). Its ClangCL toolset is not
+measured: use clang-cl with Ninja. Mutation testing runs on Linux and macOS.
 
 Run the command you test with: `supercov -- ctest --test-dir build`,
 `supercov -- ./build/tests/all`, `supercov -- make test`, or a script of your
@@ -1298,7 +1324,8 @@ A few places allow no probe, and the run names each:
   What ran in it is not observed, and the run says so.
 
 Not measured yet: C++20 modules, builds that call a compiler by its full path
-from a hand-written makefile, and builds by Bazel, Meson or MSBuild. A test
+from a hand-written makefile, and builds by Bazel, Meson or a Visual Studio
+project that CMake did not make. A test
 that compares the text of your source files sees the probes.
 
 `supercov mutants -- ctest --test-dir build` runs Mull's mutants, and a few
