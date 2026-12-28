@@ -108,13 +108,10 @@ fn a_swift_program_s_run_counts_as_a_whole() {
         &summary(&project),
         &["Lines      80.00% (4/5)", "Branches   50.00% (1/2)"],
     );
-    let assessed = project.supercov(&["runs", "latest", "assertions", "assess"]);
-    let said = assessed.stderr();
-    assert!(
-        said.contains("assertions are not assessed for Swift yet"),
-        "{said}"
-    );
-    assessed.exits(2);
+    // No test of a file of its own ran, so there is no assertion to ask about.
+    let asked = ["runs", "latest", "assertions", "assess", "--dry-run"];
+    let asked = project.supercov(&asked).exits(0);
+    assert!(asked.contains(": 0 executed statements"), "{asked}");
     // The report is a file of the package too, the next time.
     project.supercov(&CHECKS).succeeds();
     let again = project.supercov(&CHECKS);
@@ -691,10 +688,9 @@ fn a_package_that_cannot_be_readied_is_built_as_it_is() {
         // The manifest as it was, and with Supercov's part in it.
         "fs.create_dir_all#swift-build.write@11",
         "fs.create_dir_all#swift-build.write@12",
-        // The toolchain, a question about the package, and the rewriter.
+        // The toolchain, and a question about the package.
         "spawn#swift-tools.run@1",
         "spawn#swift-tools.run@3",
-        "spawn#swift-tools.run@5",
         "spawn#swift-build.build",
     ] {
         let said = run(fault);
@@ -716,10 +712,9 @@ fn a_package_that_cannot_be_readied_is_built_as_it_is() {
     let kept = kept.map(|entry| entry.unwrap().path());
     kept.filter(|path| path.join("rewriter").is_file())
         .for_each(|path| std::fs::remove_dir_all(path).unwrap());
-    let said = run("spawn#swift-tools.run@5");
+    let said = run("spawn#swift-tools.rewriter");
     let why = "Supercov's part cannot be built with this Swift (";
-    // One that lists nothing is asked for each thing before that.
-    assert!(!lists || said.contains(why), "{said}");
+    assert!(said.contains(why), "{said}");
     project.supercov(&CHECKS).succeeds();
     // A package that a command changed is described anew by the next one, and
     // from its manifest as the project has it.
