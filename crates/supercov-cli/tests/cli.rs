@@ -3599,6 +3599,57 @@ fn rust_counts_only_the_package_selected_by_this_build() {
     }
 }
 
+/// A module of a feature that is off could never have run in this build: `runs
+/// check` judges the rest exactly. A package the command did not build could
+/// have, so nothing is judged as whole without it.
+#[test]
+fn a_module_of_a_feature_that_is_off_does_not_stop_a_check() {
+    let project = Project::empty("cfg-feature");
+    project.write(
+        "Cargo.toml",
+        "[workspace]\nresolver='2'\nmembers=['a','b']\n",
+    );
+    for name in ["a", "b"] {
+        project.write(
+            &format!("{name}/Cargo.toml"),
+            &format!("[package]\nname='sample-{name}'\nversion='0.1.0'\nedition='2021'\n[features]\nother=[]\n"),
+        );
+        project.write(
+            &format!("{name}/src/lib.rs"),
+            "#[cfg(feature = \"other\")]\nmod other;\npub fn value(x: u32) -> u32 {\n    if x > 0 && x < 9 { 1 } else { 2 }\n}\n#[test]\nfn check() {\n    assert_eq!([0, 1, 9].map(value), [2, 1, 2]);\n}\n",
+        );
+        project.write(
+            &format!("{name}/src/other.rs"),
+            "pub fn other(x: u32) -> u32 {\n    if x > 0 && x < 9 { 1 } else { 2 }\n}\n",
+        );
+    }
+    let check = || {
+        let floors = ["--min-lines", "100", "--min-branches", "100"];
+        let floors = [&floors[..], &["--min-mcdc", "100"]].concat();
+        project.supercov(&[&["runs", "latest", "check"][..], &floors].concat())
+    };
+    // The second run reuses what the first built.
+    for _ in 0..2 {
+        let run = project.supercov(&["--", "cargo", "test", "--workspace"]);
+        run.succeeds();
+        let said = run.stderr();
+        let left_out = said.contains("a/src/other.rs, b/src/other.rs");
+        assert!(left_out || said.contains("reusing authenticated"), "{said}");
+        check().succeeds();
+    }
+    let scope = project
+        .supercov(&["runs", "latest", "scope", "--files"])
+        .succeeds();
+    assert!(scope.contains("not compiled by this build"), "{scope}");
+    project
+        .supercov(&["--", "cargo", "test", "-p", "sample-a"])
+        .succeeds();
+    let checked = check();
+    assert_eq!(checked.code(), 2);
+    let said = format!("{}{}", checked.stdout(), checked.stderr());
+    assert!(said.contains("unmeasured"), "{said}");
+}
+
 /// A match arm behind a `#[cfg]` no build compiled stays in the match's
 /// table, and selecting a later arm passed over it. The first run counted
 /// that and then left the arm out of the denominator; the next run, which
@@ -3847,6 +3898,23 @@ fn rust_recorder_stays_embedded_when_the_target_query_fails() {
         .join(".supercov/workspaces/workspace")
         .join(project.root.file_name().unwrap());
     assert!(!workspace.join(".supercov/recorder").exists());
+    // Asked again later in that run, and answered: the next one knows.
+    let source = std::fs::read_to_string(project.root.join("src/lib.rs")).unwrap();
+    project.write("src/lib.rs", &format!("{source}\n// Edited.\n"));
+    let next = project.supercov_with(
+        &["--", "cargo", "test", "--lib"],
+        &[(
+            "SUPERCOV_TEST_FAULT",
+            "spawn#rust-cargo-configuration.target-cfg",
+        )],
+    );
+    next.succeeds();
+    let log = next.stderr();
+    assert!(
+        !fired_at(&log, "rust-cargo-configuration.target-cfg"),
+        "{log}"
+    );
+    assert!(workspace.join(".supercov/recorder").exists(), "{log}");
 }
 
 #[test]
@@ -11815,6 +11883,50 @@ fn a_build_that_fails_in_the_switched_copy_makes_its_mutants_errors() {
     }
 }
 
+/// A folder named `build` or `dist` that git has files in is source as much as
+/// output: a test that loads one of them runs as it does without Supercov.
+#[test]
+fn a_test_loads_what_git_has_in_a_folder_named_as_output() {
+    let project = Project::empty("tracked-output");
+    for (path, text) in [
+        (
+            "package.json",
+            r#"{ "name": "x", "version": "1.0.0", "scripts": { "build": "node build/make.js", "test": "node --test" } }"#,
+        ),
+        (".gitignore", ".supercov\n/build/made.js\n"),
+        ("build/make.js", "exports.code = 'x = 1';\n"),
+        ("dist/index.js", "exports.built = true;\n"),
+        (
+            "src/a.js",
+            "exports.a = (x) => {\n  return x > 1 ? 2 : 1;\n};\n",
+        ),
+        (
+            "test/a.test.js",
+            "const { test } = require('node:test');\nconst { equal } = require('node:assert/strict');\nconst { a } = require('../src/a.js');\nconst { code } = require('../build/make.js');\nconst { built } = require('../dist/index.js');\ntest('a', () => { equal(a(1), 1); equal(code, 'x = 1'); equal(built, true); });\n",
+        ),
+    ] {
+        project.write(path, text);
+    }
+    project.git(&["init", "-q"]);
+    project.commit("tracked-output");
+    let run = project.supercov(&["--", "npm", "test"]);
+    assert!(!run.stderr().contains("starts without"), "{}", run.stderr());
+    run.succeeds();
+    let line = project
+        .supercov(&["runs", "latest", "line", "src/a.js:2"])
+        .succeeds();
+    assert!(line.contains("test/a.test.js"), "{line}");
+    // What a build made beside them is not in the copy, which is said.
+    project.write("build/made.js", "exports.made = true;\n");
+    let run = project.supercov(&["--", "npm", "test"]);
+    let said = run.stderr();
+    assert!(
+        said.contains("starts without part of `build/`, which this checkout has"),
+        "{said}"
+    );
+    run.succeeds();
+}
+
 #[test]
 fn the_command_runs_as_given_and_a_build_is_the_commands_to_run() {
     let project = Project::empty("built");
@@ -14397,6 +14509,38 @@ fn a_module_added_since_the_last_run_is_measured() {
             ],
         );
     }
+}
+
+/// Code for another system is no gap and nothing left unmeasured: a floor of
+/// everything is judged of what this one compiles.
+#[test]
+fn a_module_for_another_system_does_not_keep_a_floor_from_being_judged() {
+    let project = Project::empty("rust-other-system");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        "#[cfg(target_os = \"none\")]\npub mod board;\npub fn one() -> u32 {\n    1\n}\n#[test]\nfn is_one() {\n    assert_eq!(one(), 1);\n}\n",
+    );
+    project.write(
+        "src/board.rs",
+        "pub fn led(on: bool) -> u32 {\n    if on { 1 } else { 0 }\n}\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("a board");
+    project.supercov(&["--", "cargo", "test"]).succeeds();
+    let files = project
+        .supercov(&["runs", "latest", "scope", "--files"])
+        .succeeds();
+    assert!(
+        files.contains("EXCLUDED  src/board.rs  not compiled by this build"),
+        "{files}"
+    );
+    project
+        .supercov(&["runs", "latest", "check", "--min-lines", "100"])
+        .succeeds();
 }
 
 /// A linked worktree inside the project (`git worktree add`, as an agent's
@@ -23629,7 +23773,6 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
                 // nextest's version, rustc after initial source discovery,
                 // the test list, Cargo's metadata, the run.
                 "spawn#rust-owned-nextest.run-nextest.launch-output-1 => rust-owned-nextest.run-nextest.launch-output-1",
-                "spawn#rust-cargo-configuration.compiler-host@2 => rust-cargo-configuration.compiler-host",
                 "spawn#rust-owned-nextest.run-nextest.launch-output-2 => rust-owned-nextest.run-nextest.launch-output-2",
                 "spawn#rust-owned-nextest.run-nextest.launch-output-3 => rust-owned-nextest.run-nextest.launch-output-3",
                 "spawn#child-signal-guard.status => child-signal-guard.status",
@@ -23639,6 +23782,24 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
                 "__nextest-runner/fs.read@1",
                 "__nextest-runner/fs.create_dir@1",
                 "__nextest-runner/fs.write@1",
+            ],
+        );
+        // The host of a compiler with a wrapper is not known from rustc's
+        // version. An answer is kept, a failure is not: each asking fails.
+        #[cfg(unix)]
+        each_step_of_a_run_fails_in(
+            share,
+            "own-step-nextest-host",
+            |project| {
+                small_crate(project);
+                project.write(
+                    ".cargo/config.toml",
+                    "[build]\nrustc-wrapper = \"env\"\n[target.'cfg(unix)']\nrunner = \"env\"\n",
+                );
+            },
+            &["--", "cargo", "nextest", "run"],
+            &[
+                "spawn#rust-cargo-configuration.compiler-host=9 => rust-cargo-configuration.compiler-host",
             ],
         );
     }
@@ -31439,6 +31600,42 @@ console.log("seen=" + JSON.stringify({
     assert!(!failed.stdout().contains("seen="), "{}", failed.stdout());
 }
 
+/// Python starts while the project is read, and waits for the plan: the run is
+/// the same as one whose command started afterwards, and a run that fails
+/// before its command has run nothing of it.
+#[cfg(unix)]
+#[test]
+fn python_starts_while_the_project_is_read() {
+    // Not a version manager's script, which is not known to start Python.
+    let real = "import os, sys; print(os.path.realpath(sys.executable), end='')";
+    let mut python = std::process::Command::new("python3");
+    let python = python.args(["-c", real]).output().unwrap();
+    let python = String::from_utf8(python.stdout).unwrap();
+    let project = Project::empty("early-python");
+    project.write("w.py", "def double(n):\n    return n * 2 if n > 1 else n\n");
+    project.write(
+        "test_w.py",
+        "import os, unittest, w\nclass W(unittest.TestCase):\n    def test_double(self):\n        print('gate', os.environ.get('SUPERCOV_GATE'))\n        self.assertEqual(w.double(2), 4)\n",
+    );
+    let command = ["--", &python, "-m", "unittest"];
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let summary = |fault: &str| {
+        let ran = project.supercov_with(&command, &[("SUPERCOV_TEST_FAULT", fault)]);
+        assert_eq!(ran.code(), 0, "{fault}: {}", ran.stderr());
+        let hidden = ran.stdout().contains("gate None");
+        assert!(hidden, "the test sees no gate: {}", ran.stdout());
+        // The gate is made only where the command is one that waits.
+        let made = ran.stderr().contains("test fault at early-gate");
+        assert_eq!(made, !fault.is_empty());
+        project.supercov(&["runs", "latest", "--json"]).json()["data"]["coverage"].clone()
+    };
+    assert_eq!(summary(""), summary("early-gate"));
+    let failed = project.supercov_with(&command, &[("SUPERCOV_SOURCE_ROOTS", "nowhere")]);
+    assert_eq!(failed.code(), 1, "{}", failed.stderr());
+    assert!(!failed.stdout().contains("gate"), "{}", failed.stdout());
+}
+
 /// Modern Node copies NODE_OPTIONS onto test workers' command lines. Programs
 /// that inspect or forward process.execArgv must see their own flags in order.
 #[test]
@@ -36850,7 +37047,35 @@ fn a_playwright_pass_resumes_where_its_budget_stopped_it() {
     );
     project.write(
         "tests/purchase.spec.js",
-        "import { test, expect } from \"@playwright/test\";\ntest.describe.configure({ mode: \"serial\" });\nfor (const step of [1, 2, 3, 4, 5]) {\n  test(`waits ${step}`, async ({ page }) => {\n    await page.goto(\"/\");\n    await expect(page.locator(\"#state\")).toHaveText(\"Active\", { timeout: 20_000 });\n  });\n}\ntest(\"waits 6 and is ready\", async ({ page }) => {\n  await page.goto(\"/\");\n  await expect(page.locator(\"#state\")).toHaveText(\"Active\", { timeout: 20_000 });\n  expect(await page.evaluate(() => window.ready)).toBe(true);\n});\n",
+        // The page once never became active, for 20 s, with a mutant that
+        // changes nothing of it: a failure says what the page asked for.
+        r##"import { test, expect } from "@playwright/test";
+test.describe.configure({ mode: "serial" });
+const active = async (page) => {
+  const from = Date.now();
+  const seen = [];
+  const note = (what) => (request) => seen.push(`${Date.now() - from} ms ${what} ${request.url()} ${request.failure()?.errorText ?? ""}`);
+  page.on("request", note("asked for"));
+  page.on("requestfinished", note("got"));
+  page.on("requestfailed", note("lost"));
+  page.on("pageerror", (error) => seen.push(String(error)));
+  await page.goto("/");
+  try {
+    await expect(page.locator("#state")).toHaveText("Active", { timeout: 20_000 });
+  } catch (error) {
+    throw new Error(`the page: ${seen.join("; ")}\n${error.message}`);
+  }
+};
+for (const step of [1, 2, 3, 4, 5]) {
+  test(`waits ${step}`, async ({ page }) => {
+    await active(page);
+  });
+}
+test("waits 6 and is ready", async ({ page }) => {
+  await active(page);
+  expect(await page.evaluate(() => window.ready)).toBe(true);
+});
+"##,
     );
     project.git(&["init", "-q"]);
     project.commit("strong playwright resume");
@@ -42086,32 +42311,18 @@ fn an_interrupted_javascript_pass_leaves_no_process_running() {
 /// A Vitest project for passes cut short: `src/cart.js`'s mutants are
 /// decided at once, while each of `src/slow.js`'s holds its test for five
 /// minutes, past its limit, the test's process id written to
-/// `SUPERCOV_TEST_MARKER` first.
+/// `SUPERCOV_TEST_MARKER` first. Without a mutant that test takes 10 s: a
+/// mutant's is given three times its measured time and 10 s more, so
+/// slow.js's mutants are judged timeouts 40 s after they start, and a test
+/// has that long to cut the pass short. With no time of its own the test left
+/// 10 s, and on a busy Mac the pass had ended before a signal was sent.
 #[cfg(unix)]
 fn vitest_slow_project(label: &str) -> Project {
-    vitest_slow_project_waiting(label, 0)
-}
-
-/// `vitest_slow_project`, its slow test also taking `unmutated_ms` without
-/// a mutant: a mutant's test is given three times its measured time and
-/// 10 s more, so the longer it takes, the later slow.js's mutants are
-/// judged timeouts.
-#[cfg(unix)]
-fn vitest_slow_project_waiting(label: &str, unmutated_ms: u64) -> Project {
     let project = vitest_mutants_project(label);
     project.write("src/slow.js", "export const twice = (n) => n * 2;\n");
-    let unmutated = if unmutated_ms > 0 {
-        format!(
-            " else {{\n    await new Promise((done) => setTimeout(done, {unmutated_ms}));\n  }}"
-        )
-    } else {
-        String::new()
-    };
     project.write(
         "test/slow.test.js",
-        &format!(
-            "import {{ renameSync, writeFileSync }} from \"node:fs\";\nimport {{ expect, it }} from \"vitest\";\nimport {{ twice }} from \"../src/slow.js\";\nit(\"doubles\", async () => {{\n  if (twice(2) !== 4) {{\n    const marker = process.env.SUPERCOV_TEST_MARKER;\n    if (marker) {{\n      writeFileSync(`${{marker}}.tmp`, String(process.pid));\n      renameSync(`${{marker}}.tmp`, marker);\n    }}\n    await new Promise((done) => setTimeout(done, 300000));\n  }}{unmutated}\n  expect(twice(2)).toBe(4);\n}}, 300000);\n"
-        ),
+        "import { renameSync, writeFileSync } from \"node:fs\";\nimport { expect, it } from \"vitest\";\nimport { twice } from \"../src/slow.js\";\nit(\"doubles\", async () => {\n  if (twice(2) !== 4) {\n    const marker = process.env.SUPERCOV_TEST_MARKER;\n    if (marker) {\n      writeFileSync(`${marker}.tmp`, String(process.pid));\n      renameSync(`${marker}.tmp`, marker);\n    }\n    await new Promise((done) => setTimeout(done, 300000));\n  } else {\n    await new Promise((done) => setTimeout(done, 10000));\n  }\n  expect(twice(2)).toBe(4);\n}, 300000);\n",
     );
     project.commit("slow");
     project.supercov(&["--", "npx", "vitest", "run"]).succeeds();
@@ -42235,7 +42446,7 @@ fn a_vitest_pass_sent_a_signal_ends_in_seconds_with_what_it_decided_saved() {
 #[cfg(unix)]
 #[test]
 fn a_command_held_up_past_its_budget_is_ended_by_the_budget_s_deadline() {
-    let project = vitest_slow_project_waiting("strong-budget-deadline", 10_000);
+    let project = vitest_slow_project("strong-budget-deadline");
     let started = std::time::Instant::now();
     let held = project.supercov_with(
         &["runs", "latest", "mutants", "test", "--budget", "3"],
@@ -42273,7 +42484,7 @@ fn a_budget_ends_the_pass_and_leaves_the_rest_for_the_next() {
     // 40 s into their copies, well past the budget below. Given 13 s, the
     // limit of a test that takes no time, they were judged before a slow
     // runner's budget was spent.
-    let project = vitest_slow_project_waiting("strong-budget", 10_000);
+    let project = vitest_slow_project("strong-budget");
     let slow_ids = || {
         saved_statuses(&project)
             .into_iter()
