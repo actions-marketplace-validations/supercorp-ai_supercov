@@ -403,7 +403,7 @@ impl Terminal {
 
 /// Whether two handles are one file, pipe or device.
 #[cfg(unix)]
-fn one_place(left: &std::fs::File, right: &std::fs::File) -> bool {
+pub(crate) fn one_place(left: &std::fs::File, right: &std::fs::File) -> bool {
     use std::os::unix::fs::MetadataExt;
     left.metadata()
         .ok()
@@ -412,28 +412,28 @@ fn one_place(left: &std::fs::File, right: &std::fs::File) -> bool {
 }
 
 #[cfg(not(unix))]
-fn one_place(_left: &std::fs::File, _right: &std::fs::File) -> bool {
+pub(crate) fn one_place(_left: &std::fs::File, _right: &std::fs::File) -> bool {
     false
 }
 
 #[cfg(unix)]
-fn own_handle(stream: &impl std::os::fd::AsFd) -> Option<std::fs::File> {
+pub(crate) fn own_handle(stream: &impl std::os::fd::AsFd) -> Option<std::fs::File> {
     stream.as_fd().try_clone_to_owned().ok().map(Into::into)
 }
 
 #[cfg(windows)]
-fn own_handle(stream: &impl std::os::windows::io::AsHandle) -> Option<std::fs::File> {
+pub(crate) fn own_handle(stream: &impl std::os::windows::io::AsHandle) -> Option<std::fs::File> {
     stream.as_handle().try_clone_to_owned().ok().map(Into::into)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn own_handle<T>(_stream: &T) -> Option<std::fs::File> {
+pub(crate) fn own_handle<T>(_stream: &T) -> Option<std::fs::File> {
     None
 }
 
 /// How long a stream is still read after the command has ended. It ends with
 /// the command unless a process the command left behind holds it open.
-const RELAY_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const RELAY_GRACE: Duration = Duration::from_secs(2);
 
 impl Relays {
     /// Ask for a pipe on each stream that is not a terminal and can be
@@ -1984,6 +1984,10 @@ fn groups_apart(processes: &[ProcessSnapshot], own: i32) -> std::collections::BT
         .collect()
 }
 
+/// How the names of the variables begin that tell whose a process is.
+#[cfg(unix)]
+pub(crate) const MARKER: &str = "SUPERCOV_SUPERVISED_";
+
 /// A variable name for one supervised command: every process it starts
 /// inherits it, so they are found wherever their parents left them. Named
 /// apart for each command and each Supercov, so the commands of a run
@@ -1992,16 +1996,46 @@ fn groups_apart(processes: &[ProcessSnapshot], own: i32) -> std::collections::BT
 pub(crate) fn supervision_marker() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("SUPERCOV_SUPERVISED_{}_{next}", std::process::id())
+    format!("{MARKER}{}_{next}", std::process::id())
 }
 
-/// The live processes started with `marker` in their environment (a
-/// zombie has ended: only its parent's wait is left of it), with the
+/// The marker of a command that Swift's tools are run by. SwiftPM keeps what
+/// it read of a package for the environment it read it in, and reads all of it
+/// again where one variable is another: so it is that of the copy, which one
+/// command at a time runs in.
+#[cfg(unix)]
+fn steady_marker(spec: &CommandSpec) -> Option<String> {
+    let copy = spec.cwd.as_os_str();
+    let environment = spec.environment.iter().flatten();
+    let mut copies = environment.filter(|(name, _)| name == crate::swift_tools::COPY_VARIABLE);
+    copies.find(|(_, of)| of == copy)?;
+    let of = crate::swift_build::digest(copy.as_encoded_bytes());
+    Some(format!("{MARKER}{of}"))
+}
+
+/// The live processes started with `marker` in their environment, with the
 /// process group each is in now.
 #[cfg(unix)]
 fn marked_processes(marker: &str) -> Vec<(i32, i32)> {
+    processes_with(|environment| value_in(environment, marker).is_some())
+}
+
+/// What `environment` sets `name` to.
+#[cfg(unix)]
+pub(crate) fn value_in<'a>(environment: &'a [OsString], name: &str) -> Option<&'a [u8]> {
+    let mut values = environment.iter().filter_map(|variable| {
+        let value = variable.as_encoded_bytes().strip_prefix(name.as_bytes());
+        value.and_then(|value| value.strip_prefix(b"="))
+    });
+    values.next()
+}
+
+/// The live processes started with an environment that is `theirs` (a
+/// zombie has ended: only its parent's wait is left of it), with the
+/// process group each is in now.
+#[cfg(unix)]
+pub(crate) fn processes_with(theirs: impl Fn(&[OsString]) -> bool) -> Vec<(i32, i32)> {
     use sysinfo::{ProcessRefreshKind, ProcessStatus, RefreshKind, System, UpdateKind};
-    let set = format!("{marker}=");
     let system = System::new_with_specifics(
         RefreshKind::nothing()
             .with_processes(ProcessRefreshKind::nothing().with_environ(UpdateKind::Always)),
@@ -2010,11 +2044,7 @@ fn marked_processes(marker: &str) -> Vec<(i32, i32)> {
         .processes()
         .iter()
         .filter(|(_, process)| {
-            process.status() != ProcessStatus::Zombie
-                && process
-                    .environ()
-                    .iter()
-                    .any(|variable| variable.as_encoded_bytes().starts_with(set.as_bytes()))
+            process.status() != ProcessStatus::Zombie && theirs(process.environ())
         })
         // SAFETY: `getpgid` takes no pointer; of a process gone since the
         // list was read it fails (-1), and the process is left out.
@@ -2238,8 +2268,9 @@ impl ProcessSupervisor {
             return Ok((child, guard, marker, Relays(Vec::new())));
         }
         let mut command = spec.command()?;
-        let marker = supervision_marker();
+        let marker = steady_marker(spec).unwrap_or_else(supervision_marker);
         command.env(&marker, "1");
+        crate::last_resort::tell(&marker);
         let targets = Relays::request(&mut command, spec.console.as_ref());
         let (mut child, guard) = spawn_contained(
             &mut command,
@@ -3287,6 +3318,32 @@ mod tests {
     #[test]
     fn a_group_orphaned_as_its_command_ends_is_ended_too() {
         ends_a_group_orphaned_as_its_command_ends("0");
+    }
+
+    /// Swift reads its packages again for each environment that is another, so
+    /// every run of a copy has the same marker; no other command has it.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_swift_runs_in_has_a_marker_of_its_own() {
+        let marker = |cwd: &str, copy: Option<&str>| {
+            let copy = copy.map(|copy| (crate::swift_tools::COPY_VARIABLE.into(), copy.into()));
+            steady_marker(&CommandSpec {
+                program: "swift".into(),
+                arguments: Vec::new(),
+                cwd: cwd.into(),
+                environment: copy.map(|copy| vec![copy]),
+                captured_output: None,
+                keep_failed_output: false,
+                console: None,
+            })
+        };
+        let first = marker("/a", Some("/a")).unwrap();
+        assert!(first.starts_with("SUPERCOV_SUPERVISED_"));
+        assert_eq!(marker("/a", Some("/a")), Some(first.clone()));
+        assert_ne!(marker("/b", Some("/b")), Some(first));
+        // What a test starts elsewhere inherits the variable.
+        assert_eq!(marker("/b", Some("/a")), None);
+        assert_eq!(marker("/a", None), None);
     }
 
     /// As above, with the orphan still in the command's own group when the
