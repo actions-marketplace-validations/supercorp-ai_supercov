@@ -60,9 +60,35 @@ fn result_path(index: usize) -> String {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RustEventRuns<'a> {
-    hits: &'a Hits,
+    hits: RecordedHits<'a>,
     comparisons: &'a [crate::coverage_report::ComparisonSnapshot],
     event_runs: RustEventData<'a>,
+}
+
+/// A test's hits by name, or as the ids the archive holds once.
+#[derive(Clone, Copy)]
+struct Packing<'a> {
+    packer: &'a crate::result_ids::Packer<'a>,
+    previous: &'a std::cell::Cell<i64>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum RecordedHits<'a> {
+    Named(&'a Hits),
+    Packed(crate::result_ids::PackedHits<'a>),
+}
+
+impl<'a> RecordedHits<'a> {
+    fn of(hits: &'a Hits, packing: Option<Packing<'a>>) -> Self {
+        packing.map_or(Self::Named(hits), |Packing { packer, previous }| {
+            Self::Packed(crate::result_ids::PackedHits {
+                hits,
+                packer,
+                previous,
+            })
+        })
+    }
 }
 
 #[derive(serde::Serialize, Default)]
@@ -79,6 +105,7 @@ fn rust_event_runs<'a>(
     snapshot: &'a RuntimeSnapshot,
     phases: &'a [CoveragePhase],
     witnessed: &[EventRef],
+    packing: Option<Packing<'a>>,
 ) -> Option<RustEventRuns<'a>> {
     if !snapshot.logicals.is_empty() || snapshot.phase_id.is_some() {
         return None;
@@ -120,7 +147,7 @@ fn rust_event_runs<'a>(
                 }));
             });
         return Some(RustEventRuns {
-            hits: &snapshot.hits,
+            hits: RecordedHits::of(&snapshot.hits, packing),
             comparisons: &snapshot.comparisons,
             event_runs: runs,
         });
@@ -161,22 +188,34 @@ fn rust_event_runs<'a>(
         previous = event.timestamp_ms;
     }
     Some(RustEventRuns {
-        hits: &snapshot.hits,
+        hits: RecordedHits::of(&snapshot.hits, packing),
         comparisons: &snapshot.comparisons,
         event_runs: runs,
     })
 }
 
-fn rust_archive_result(raw: &RawTestResult, witnessed: &[EventRef]) -> Vec<u8> {
+fn rust_archive_result(
+    raw: &RawTestResult,
+    witnessed: &[EventRef],
+    packer: Option<&crate::result_ids::Packer<'_>>,
+) -> Vec<u8> {
+    let previous = std::cell::Cell::new(0);
+    let packing = packer.map(|packer| Packing {
+        packer,
+        previous: &previous,
+    });
     let Some(runtime) = raw
         .runtime
         .iter()
-        .map(|snapshot| rust_event_runs(snapshot, &raw.phases, witnessed))
+        .map(|snapshot| rust_event_runs(snapshot, &raw.phases, witnessed, packing))
         .collect::<Option<Vec<_>>>()
     else {
         // Native attempts with a wide vector already have their events
         // expanded by dense_regions. Public callers always supply full events.
-        return serde_json::to_vec(raw).expect("plain data serializes");
+        return packer.map_or_else(
+            || serde_json::to_vec(raw).expect("plain data serializes"),
+            |packer| packer.pack_result(raw),
+        );
     };
     let result = crate::coverage_report::TestResultRecord {
         runtime,
@@ -198,7 +237,10 @@ fn rust_archive_result(raw: &RawTestResult, witnessed: &[EventRef]) -> Vec<u8> {
         span: raw.span,
         duration_ms: raw.duration_ms,
     };
-    serde_json::to_vec(&result).expect("plain data serializes")
+    packer.map_or_else(
+        || serde_json::to_vec(&result).expect("plain data serializes"),
+        |packer| packer.pack(&result, &previous),
+    )
 }
 
 impl RustFrontendRun {
@@ -229,8 +271,19 @@ impl RustFrontendRun {
                     .expect("plain data serializes"),
             },
         ];
-        let records = crate::threads::parallel_map(&self.request.raw_results, |raw| {
-            rust_archive_result(raw, events.of(raw))
+        // Where the tests name the same ids over and over, the archive holds
+        // each once: ripgrep's thousand tests wrote theirs a million times.
+        let results = &self.request.raw_results;
+        let ids = crate::result_ids::repeated(&self.request.manifest, results);
+        let packer = ids
+            .as_deref()
+            .map(|ids| crate::result_ids::Packer::new(ids, results));
+        entries.extend(ids.as_ref().map(|ids| EvidenceArchiveEntry {
+            path: crate::result_ids::RESULT_IDS_ENTRY.into(),
+            contents: serde_json::to_vec(ids).expect("plain data serializes"),
+        }));
+        let records = crate::threads::parallel_map(results, |raw| {
+            rust_archive_result(raw, events.of(raw), packer.as_ref())
         });
         entries.extend(records.into_iter().enumerate().map(|(index, contents)| {
             EvidenceArchiveEntry {
@@ -314,6 +367,8 @@ struct CargoMessage {
     profile: Option<CargoArtifactProfile>,
     executable: Option<PathBuf>,
     manifest_path: Option<PathBuf>,
+    #[serde(default)]
+    fresh: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -328,7 +383,7 @@ struct CargoArtifactProfile {
     test: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 struct TestArtifact {
     executable: PathBuf,
     name: String,
@@ -1200,7 +1255,7 @@ fn build_owned_arguments(arguments: Vec<String>) -> Result<Vec<String>, RustTest
 fn build_test_artifacts(
     project: &PreparedRustProject,
     lint_invocation: &CargoTestInvocation,
-) -> Result<Vec<TestArtifact>, RustTestRunnerError> {
+) -> Result<BuiltTests, RustTestRunnerError> {
     let mut invocation = lint_invocation.clone();
     invocation.arguments = build_owned_arguments(invocation.arguments)?;
     invocation
@@ -1241,6 +1296,7 @@ fn build_test_artifacts(
     let canonical_target = fs::canonicalize(&project.target_directory)
         .map_err(|error| RustTestRunnerError::Io(error.to_string()))?;
     let mut artifacts = Vec::new();
+    let mut fresh = true;
     // Cargo ends its messages with `build-finished`, so there is a line.
     output
         .stdout
@@ -1249,6 +1305,7 @@ fn build_test_artifacts(
         .try_for_each(|line| -> Result<(), RustTestRunnerError> {
             let message: CargoMessage = serde_json::from_slice(line)
                 .map_err(|error| RustTestRunnerError::CargoJson(error.to_string()))?;
+            fresh &= message.fresh || message.reason != "compiler-artifact";
             if message.reason != "compiler-artifact"
                 || !message.profile.as_ref().is_some_and(|profile| profile.test)
             {
@@ -1294,7 +1351,44 @@ fn build_test_artifacts(
             "Cargo emitted no libtest artifacts".into(),
         ));
     }
-    Ok(artifacts)
+    Ok(BuiltTests { artifacts, fresh })
+}
+
+/// The test binaries Cargo named, and whether it built nothing to do so.
+struct BuiltTests {
+    artifacts: Vec<TestArtifact>,
+    fresh: bool,
+}
+
+/// In the copy: the binaries a run found built, for the next one to start its
+/// tests from while Cargo is still looking whether they are.
+const BUILT_TESTS: &str = ".supercov/rust-built-tests.json";
+
+/// What `BUILT_TESTS` holds. It is written only once Cargo has built nothing
+/// for the copy as it is: a project Cargo builds something of each time never
+/// has its tests started early.
+#[derive(Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+struct RememberedTests {
+    target_libdir: PathBuf,
+    artifacts: Vec<TestArtifact>,
+}
+
+impl RememberedTests {
+    fn read(project: &PreparedRustProject) -> Option<Self> {
+        let text = fs::read(project.workspace_root.join(BUILT_TESTS)).ok()?;
+        serde_json::from_slice(&text).ok()
+    }
+
+    /// Remembers this build when `fresh`, and forgets any other.
+    fn keep(&self, project: &PreparedRustProject, fresh: bool) {
+        let path = project.workspace_root.join(BUILT_TESTS);
+        if fresh {
+            let text = serde_json::to_vec(self).expect("plain data serializes");
+            let _ = fs::write(path, text);
+        } else {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// How a test artifact runs: as itself, or through the runner Cargo would
@@ -1583,20 +1677,48 @@ pub(crate) struct RustEvidence {
 /// The manifest and the probe layout stay fixed while a batch of tests
 /// is read. Share their lookups, keeping observations local to each attempt.
 pub(crate) struct EvidenceIndex<'a> {
-    points: FastSet<&'a str>,
+    /// What a test can hit, in order: a test's hits are places in this list.
+    names: std::sync::Arc<[String]>,
+    /// The place of each point and branch alternative.
+    places: FastMap<&'a str, u32>,
     asserting: FastMap<&'a str, &'a crate::coverage_report::PointMeta>,
-    alternatives: FastSet<&'a str>,
-    decisions: FastMap<&'a str, &'a crate::coverage_report::DecisionMeta>,
+    decisions: FastMap<&'a str, IndexedDecision<'a>>,
+}
+
+struct IndexedDecision<'a> {
+    meta: &'a crate::coverage_report::DecisionMeta,
+    /// The places of its outcomes, false and true.
+    outcomes: [u32; 2],
 }
 
 impl<'a> EvidenceIndex<'a> {
     pub(crate) fn new(manifest: &'a CoverageManifest) -> Self {
+        let known = manifest.points.iter().map(|point| point.id.as_str());
+        let known = known.chain(manifest_alternatives(manifest));
+        let outcome = |id: &str, outcome| format!("{id}:outcome:{outcome}");
+        let mut names = known
+            .clone()
+            .map(str::to_owned)
+            .chain(
+                manifest
+                    .decisions
+                    .iter()
+                    .flat_map(|decision| [false, true].map(|value| outcome(&decision.id, value))),
+            )
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        names.dedup();
+        let by_name = names.iter().map(String::as_str).zip(0..);
+        let by_name = by_name.collect::<FastMap<_, u32>>();
+        let places = known.map(|id| (id, by_name[id])).collect();
+        let decisions = manifest.decisions.iter().map(|meta| {
+            let outcomes = [false, true].map(|value| by_name[outcome(&meta.id, value).as_str()]);
+            (meta.id.as_str(), IndexedDecision { meta, outcomes })
+        });
+        let decisions = decisions.collect();
         Self {
-            points: manifest
-                .points
-                .iter()
-                .map(|point| point.id.as_str())
-                .collect(),
+            names: names.into(),
+            places,
             // An assertion in test code names a site outside the measured points.
             asserting: manifest
                 .points
@@ -1604,12 +1726,7 @@ impl<'a> EvidenceIndex<'a> {
                 .chain(&manifest.assertion_sites)
                 .map(|point| (point.id.as_str(), point))
                 .collect(),
-            alternatives: manifest_alternatives(manifest),
-            decisions: manifest
-                .decisions
-                .iter()
-                .map(|decision| (decision.id.as_str(), decision))
-                .collect(),
+            decisions,
         }
     }
 }
@@ -1633,17 +1750,13 @@ pub(crate) fn snapshot_reader(
 }
 
 /// Every branch alternative of `manifest`, by id.
-fn manifest_alternatives(manifest: &CoverageManifest) -> FastSet<&str> {
-    manifest
-        .branches
-        .iter()
-        .flat_map(|branch| {
-            branch
-                .alternatives
-                .iter()
-                .map(|alternative| alternative.id.as_str())
-        })
-        .collect()
+fn manifest_alternatives(manifest: &CoverageManifest) -> impl Iterator<Item = &str> + Clone {
+    manifest.branches.iter().flat_map(|branch| {
+        branch
+            .alternatives
+            .iter()
+            .map(|alternative| alternative.id.as_str())
+    })
 }
 
 /// A later match arm records a missed hit for earlier arms, even those
@@ -1656,18 +1769,28 @@ fn drop_settled_alternatives(
     measured: &CoverageManifest,
     settled: &CoverageManifest,
 ) {
-    let kept = manifest_alternatives(settled);
+    let kept = manifest_alternatives(settled).collect::<FastSet<_>>();
     let dropped = manifest_alternatives(measured)
-        .into_iter()
         .filter(|id| !kept.contains(id))
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>();
+        .collect::<FastSet<_>>();
     if dropped.is_empty() {
         return;
     }
-    for raw in results {
-        let mut witnessed = events.take(raw);
-        retain_measured(&mut raw.runtime[0], &mut witnessed, &dropped);
+    // A test's record, taken out, settled beside the others and put back.
+    let taken = results
+        .iter_mut()
+        .map(|raw| {
+            let snapshot = std::mem::take(&mut raw.runtime[0]);
+            std::sync::Mutex::new((snapshot, events.take(raw)))
+        })
+        .collect::<Vec<_>>();
+    crate::threads::parallel_map(&taken, |record| {
+        let (snapshot, witnessed) = &mut *record.lock().expect("no other holds it");
+        retain_measured(snapshot, witnessed, &dropped);
+    });
+    for (raw, record) in results.iter_mut().zip(taken) {
+        let (snapshot, witnessed) = record.into_inner().expect("settling panics nowhere");
+        raw.runtime[0] = snapshot;
         events.keep(raw, witnessed);
     }
 }
@@ -1678,18 +1801,18 @@ fn drop_settled_alternatives(
 fn retain_measured(
     snapshot: &mut RuntimeSnapshot,
     witnessed: &mut Vec<EventRef>,
-    dropped: &BTreeSet<String>,
+    dropped: &FastSet<&str>,
 ) {
     if !witnessed.is_empty() {
         let mut kept = 0;
         let mut numbers = Vec::new();
-        let mut keep = |id: &String| {
+        let mut keep = |id: &str| {
             let include = !dropped.contains(id);
             numbers.push(include.then_some(kept));
             kept += i64::from(include);
             include
         };
-        snapshot.hits.edit(|hits| hits.retain(&mut keep));
+        snapshot.hits.retain(&mut keep);
         witnessed.retain_mut(|EventRef { reference, .. }| {
             if *reference < 0 {
                 return true;
@@ -1701,20 +1824,18 @@ fn retain_measured(
             false
         });
     } else {
-        snapshot
-            .hits
-            .edit(|hits| hits.retain(|id| !dropped.contains(id)));
+        snapshot.hits.retain(|id| !dropped.contains(id));
     }
     snapshot
         .events
-        .retain(|event| event.event_type != "hit" || !dropped.contains(&event.id));
+        .retain(|event| event.event_type != "hit" || !dropped.contains(event.id.as_str()));
 }
 
 /// Each region retains its record order. The attempt names its assertion
 /// phases because every process numbers its own records from one.
-pub(crate) fn snapshot_regions(
+pub(crate) fn snapshot_regions<'r>(
     index: &EvidenceIndex<'_>,
-    regions: impl IntoIterator<Item = Vec<crate::rust_runtime::RustProbeEntry>>,
+    regions: impl IntoIterator<Item = Vec<crate::rust_runtime::RustProbeEntry<'r>>>,
     attempt: &str,
 ) -> Result<RustEvidence, RustTestRunnerError> {
     let (mut evidence, events) = dense_regions(index, regions, attempt)?;
@@ -1753,15 +1874,15 @@ fn expand_events(snapshot: &mut RuntimeSnapshot, phases: &[CoveragePhase], event
     ));
 }
 
-fn dense_regions(
+fn dense_regions<'r>(
     index: &EvidenceIndex<'_>,
-    regions: impl IntoIterator<Item = Vec<crate::rust_runtime::RustProbeEntry>>,
+    regions: impl IntoIterator<Item = Vec<crate::rust_runtime::RustProbeEntry<'r>>>,
     attempt: &str,
 ) -> Result<(RustEvidence, Vec<EventRef>), RustTestRunnerError> {
     let EvidenceIndex {
-        points,
+        names,
+        places,
         asserting,
-        alternatives,
         decisions,
     } = index;
     // Hit order in the snapshot is lexical. Events keep observation order,
@@ -1796,10 +1917,10 @@ fn dense_regions(
                         .insert(outcome.to_owned());
                 }
                 RustProbeObservation::Hit { id } => {
-                    if !points.contains(id.as_str()) && !alternatives.contains(id.as_str()) {
-                        return Err(RustTestRunnerError::UnknownProbe(id));
-                    }
-                    hits.push((id, sequence));
+                    let Some(place) = places.get(id) else {
+                        return Err(RustTestRunnerError::UnknownProbe(id.into()));
+                    };
+                    hits.push((*place, sequence));
                     pending.entry(thread).or_default().push(sequence);
                 }
                 RustProbeObservation::Decision {
@@ -1807,27 +1928,27 @@ fn dense_regions(
                     values,
                     outcome,
                 } => {
-                    let Some(meta) = decisions.get(id.as_str()) else {
-                        return Err(RustTestRunnerError::UnknownProbe(id));
+                    let Some(IndexedDecision { meta, outcomes }) = decisions.get(id) else {
+                        return Err(RustTestRunnerError::UnknownProbe(id.into()));
                     };
                     if values.len() != meta.conditions.len() {
                         return Err(RustTestRunnerError::InvalidVector {
-                            id,
+                            id: id.into(),
                             expected: meta.conditions.len(),
                             actual: values.len(),
                         });
                     }
                     // Outcome hits enter the test's set. The assertion
                     // witnesses the vector, not a second hit event.
-                    hits.push((format!("{}:outcome:{}", meta.id, outcome), 0));
+                    hits.push((outcomes[usize::from(outcome)], 0));
                     vectors.push((id, values, outcome, sequence));
                     pending.entry(thread).or_default().push(sequence);
                 }
                 RustProbeObservation::Assertion { id } => {
                     // The marker names the statement that asserts: a point
                     // of this manifest, or an assertion site in test code.
-                    let Some(point) = asserting.get(id.as_str()) else {
-                        return Err(RustTestRunnerError::UnknownProbe(id));
+                    let Some(point) = asserting.get(id) else {
+                        return Err(RustTestRunnerError::UnknownProbe(id.into()));
                     };
                     let witnessed = pending.remove(&thread).unwrap_or_default();
                     let phase_id = format!("{attempt}:assertion:{sequence}");
@@ -1855,11 +1976,11 @@ fn dense_regions(
     // Number hits and vectors as we produce the snapshot in lexical
     // order. Every occurrence has a position, including repeated hits in
     // different regions. Slot zero is unused by real sequence numbers.
-    hits.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    hits.sort_unstable();
     let mut distinct = Vec::with_capacity(hits.len());
-    for (id, sequence) in hits {
-        if distinct.last() != Some(&id) {
-            distinct.push(id);
+    for (place, sequence) in hits {
+        if distinct.last() != Some(&place) {
+            distinct.push(place);
         }
         references[sequence as usize] = (distinct.len() - 1) as i64;
     }
@@ -1869,7 +1990,7 @@ fn dense_regions(
     for (id, values, outcome, sequence) in vectors {
         if decision_snapshots.last().is_none_or(|d| d.id != id) {
             decision_snapshots.push(DecisionSnapshot {
-                id,
+                id: id.into(),
                 vectors: Vec::new(),
             });
         }
@@ -1894,7 +2015,7 @@ fn dense_regions(
         .collect();
     let mut snapshot = RuntimeSnapshot {
         decisions: decision_snapshots,
-        hits: distinct.into(),
+        hits: Hits::at(names, distinct),
         logicals: Vec::new(),
         comparisons: values
             .into_iter()
@@ -2785,7 +2906,7 @@ pub fn build_prepared_rust_tests(
         ));
     }
     let build_started = Instant::now();
-    let artifacts = build_test_artifacts(project, &invocation)?;
+    let artifacts = build_test_artifacts(project, &invocation)?.artifacts;
     let build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
     let project = without_uncompiled_sources(project, diagnostics)?;
     Ok(BuiltRustTests {
@@ -2974,17 +3095,47 @@ pub(crate) fn run_project_tests(
     // `cargo test --doc` alone builds nothing here: Cargo refuses `--no-run`
     // with `--doc`, and the doctest phase below builds what it runs.
     // nextest builds for itself; Cargo builds the libtest artifacts here.
-    let (target_libdir, artifacts) =
-        if selection.run_libtests && invocation.kind == RustCargoCommandKind::CargoTest {
-            let (libdir, artifacts) = crate::threads::both(
-                || rustc_target_libdir(project, &invocation),
-                || build_test_artifacts(project, &invocation),
-            );
-            let artifacts = artifacts?;
-            (libdir?, artifacts)
-        } else {
-            (PathBuf::new(), Vec::new())
+    // Asked to run without capture, each test does, and what it writes is
+    // shown as it writes it: a test that starts a server and prints while it
+    // waits is seen waiting.
+    let uncaptured = invocation
+        .runner_arguments
+        .iter()
+        .any(|argument| matches!(argument.as_str(), "--nocapture" | "--no-capture"));
+    let builds = selection.run_libtests && invocation.kind == RustCargoCommandKind::CargoTest;
+    let build = || -> Result<(RememberedTests, bool), RustTestRunnerError> {
+        let (libdir, built) = crate::threads::both(
+            || rustc_target_libdir(project, &invocation),
+            || build_test_artifacts(project, &invocation),
+        );
+        let built = built?;
+        let tests = RememberedTests {
+            target_libdir: libdir?,
+            artifacts: built.artifacts,
         };
+        Ok((tests, built.fresh))
+    };
+    // Cargo takes tens of milliseconds to find that nothing is to be built,
+    // longer than many a suite. Where the last run of this very copy found
+    // that, the tests start while Cargo looks again; should it build after
+    // all, they run again from what it built. What they write as they run
+    // would be shown twice, and a Worker is not started for nothing.
+    let remembered = (builds && !uncaptured && rust_workers.is_none())
+        .then(|| RememberedTests::read(project))
+        .flatten();
+    let early = remembered.is_some();
+    let mut tests = match remembered {
+        Some(tests) => tests,
+        None if builds => {
+            let (tests, fresh) = build()?;
+            tests.keep(project, fresh);
+            tests
+        }
+        None => RememberedTests {
+            target_libdir: PathBuf::new(),
+            artifacts: Vec::new(),
+        },
+    };
     let build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
     // A signal that reaches the runner alone must not leave the test
     // processes running: on 2026-09-07 an orphaned tokio test spun on two
@@ -3074,7 +3225,6 @@ pub(crate) fn run_project_tests(
         })
         .cloned()
         .collect::<Vec<_>>();
-    let mut tasks = Vec::new();
     // Through the target runner the user configured, when there is one.
     let launcher =
         ArtifactLauncher::for_invocation(project, &invocation, &evidence_root.join("hooks"))?
@@ -3086,173 +3236,192 @@ pub(crate) fn run_project_tests(
         );
     }
     let requested = libtest_selection.test_threads;
-    // Each binary's tests, and how many it has where none were asked for.
-    let listed = crate::threads::parallel_map_up_to(
-        &artifacts,
-        libtest_parallelism(requested),
-        |artifact| {
-            let list = |arguments: &[String]| {
-                list_tests(
-                    &launcher,
-                    &artifact.executable,
-                    arguments,
-                    &dynamic_library_environment(&target_libdir, &artifact.executable),
-                )
-            };
-            let tests = list(&libtest_selection.list_arguments)?;
-            let all = if tests.is_empty() {
-                Some(list(&["--include-ignored".to_owned()])?.len())
-            } else {
-                None
-            };
-            Ok::<_, RustTestRunnerError>((tests, all))
-        },
-    );
-    let mut unasked = Vec::new();
-    for ((artifact_index, artifact), listed) in artifacts.iter().enumerate().zip(listed) {
-        let (tests, all) = listed?;
-        if let Some(all) = all {
-            unasked.push((artifact, all));
-        }
-        preflight_rust_test_contexts(tests.clone())
-            .map_err(|error| RustTestRunnerError::Context(error.to_string()))?;
-        for (test_index, test) in tests.into_iter().enumerate() {
-            let directory = evidence_root.join(format!("{artifact_index:04}-{test_index:08}"));
-            // fault-site: rust-test-runner.test-evidence-directory
-            fs::create_dir(&directory)
-                .map_err(|error| RustTestRunnerError::Io(error.to_string()))?;
-            tasks.push(ProcessTask {
-                ordinal: tasks.len(),
-                artifact_index,
-                test_index,
-                artifact: artifact.clone(),
-                test,
-                directory,
-            });
-        }
-    }
-    // Each child runs just one test. Apply libtest's concurrency setting
-    // here, where the independent test processes are actually scheduled.
-    let workers = libtest_parallelism(requested).min(tasks.len());
-    schedule(&mut tasks, workers, &request.root);
-    let thread_argument = requested.map(|threads| format!("--test-threads={threads}"));
-    let next = AtomicUsize::new(0);
-    // Asked to run without capture, each test does, and what it writes is
-    // shown as it writes it: a test that starts a server and prints while it
-    // waits is seen waiting.
-    let uncaptured = invocation
-        .runner_arguments
-        .iter()
-        .any(|argument| matches!(argument.as_str(), "--nocapture" | "--no-capture"));
-    if options.publish_on_cancel {
-        crate::child_signal_guard::allow_cancellation();
-    }
-    // A nextest run has returned above: this is `cargo test`. Its doctests
-    // run beside the libtest cases rather than after them: each case, either
-    // kind, is a process of its own writing its own evidence directory, so
-    // attribution does not depend on what else runs. Past the run's deadline
-    // they are not started.
-    let start_doctests = selection.run_doctests && !crate::child_signal_guard::stopping_cases();
-    let (outcomes, doctests) = std::thread::scope(|scope| {
-        let doctests = start_doctests.then(|| {
-            crate::threads::spawn_scoped(scope, || {
-                // What the doctests say is written after the libtest reports,
-                // where `cargo test` prints it.
-                let mut written = Vec::new();
-                let mut exit = 0;
-                let results = crate::rust_owned_doctests::run_doctests(
-                    project,
-                    &invocation,
-                    &selection,
-                    &evidence_root.join("doctests"),
-                    run_id,
-                    &mut written,
-                    &mut exit,
-                );
-                (results, written, exit)
-            })
-        });
-        let (send, receive) = std::sync::mpsc::channel();
-        let launch = |send: std::sync::mpsc::Sender<Activity>| {
-            loop {
-                // Past the run's deadline no other test is started.
-                if crate::child_signal_guard::stopping_cases() {
-                    break;
-                }
-                let index = next.fetch_add(1, Ordering::Relaxed);
-                let Some(task) = tasks.get(index) else { break };
-                let run = |command: &mut Command| {
-                    // Each libtest process starts its own scratch-file counters at
-                    // zero. Keep simultaneous native cases from deleting one
-                    // another's files, including files used by their children.
-                    // Integration tests can start the same Worker from different
-                    // packages. They must see the same locks before rebuilding
-                    // a bundle that another test's wrangler is watching.
-                    let worker_suite =
-                        rust_workers.is_some() && task.artifact.kind == "integration";
-                    let _scratch = (workers > 1 && launcher.runner.is_none() && !worker_suite)
-                        .then(|| test_scratch_directory(command))
-                        .transpose()?;
-                    if uncaptured {
-                        command.arg("--nocapture");
-                    }
-                    crate::child_signal_guard::test_output(
-                        command,
-                        uncaptured.then_some(shown_without_capture),
-                        options.timeout,
+    let run_cases = |tests: &RememberedTests, diagnostics: &mut dyn Write| {
+        let RememberedTests {
+            target_libdir,
+            artifacts,
+        } = tests;
+        let mut tasks = Vec::new();
+        // Each binary's tests, and how many it has where none were asked for.
+        let listed = crate::threads::parallel_map_up_to(
+            artifacts,
+            libtest_parallelism(requested),
+            |artifact| {
+                let list = |arguments: &[String]| {
+                    list_tests(
+                        &launcher,
+                        &artifact.executable,
+                        arguments,
+                        &dynamic_library_environment(target_libdir, &artifact.executable),
                     )
                 };
-                let started = Instant::now();
-                let _ = send.send(Activity::Started(index, started));
-                let result = run(launcher
-                    .command(&task.artifact.executable, Some(&task.directory))
-                    // No --nocapture unless asked: libtest's in-memory capture is what
-                    // plain `cargo test` gives users, and it re-emits a
-                    // failing test's output, which `.output()` still
-                    // receives. Streaming instead turns every print in a
-                    // hot loop into an unbuffered stderr syscall: bytes'
-                    // advance_bytes_mut_remaining_capacity prints per
-                    // iteration, and --nocapture alone cost 6.9s of its
-                    // 14.4s (baseline 8.0s streamed vs 1.0s captured).
-                    .args(["--exact", &task.test])
-                    .args(&thread_argument)
-                    .args(&ignored_mode)
-                    .args(coloured_results.then_some("--color=always"))
-                    .current_dir(&task.artifact.package_directory)
-                    .envs(instrumented_stack_environment())
-                    .env(crate::rust_runtime::RUN_ID_ENV, run_id)
-                    .envs(dynamic_library_environment(
-                        &target_libdir,
-                        &task.artifact.executable,
-                    ))
-                    .envs(crate::rust_runtime::evidence_environment(
-                        &project.probes.token,
-                        &task.directory,
-                    ))
-                    .envs(
-                        rust_workers
-                            .iter()
-                            .flat_map(|workers| workers.environment()),
-                    ));
-                let _ = send.send(Activity::Finished(index, result, started.elapsed()));
+                let tests = list(&libtest_selection.list_arguments)?;
+                let all = if tests.is_empty() {
+                    Some(list(&["--include-ignored".to_owned()])?.len())
+                } else {
+                    None
+                };
+                Ok::<_, RustTestRunnerError>((tests, all))
+            },
+        );
+        let mut unasked = Vec::new();
+        for ((artifact_index, artifact), listed) in artifacts.iter().enumerate().zip(listed) {
+            let (tests, all) = listed?;
+            if let Some(all) = all {
+                unasked.push((artifact_index, all));
             }
-        };
-        let launchers = (0..workers)
-            .map(|_| {
-                let sender = send.clone();
-                crate::threads::spawn_scoped(scope, move || launch(sender))
-            })
-            .collect::<Vec<_>>();
-        drop(send);
-        let outcomes = progress(receive, &tasks, &options, diagnostics);
-        launchers
-            .into_iter()
-            .for_each(|launcher| launcher.join().unwrap_or_else(crate::threads::rethrow));
-        let doctests = doctests.map(|phase| phase.join().expect("the doctest phase panicked"));
-        (outcomes, doctests)
-    });
-    crate::child_signal_guard::finish_cases();
-    let mut outcomes = outcomes?;
+            preflight_rust_test_contexts(tests.clone())
+                .map_err(|error| RustTestRunnerError::Context(error.to_string()))?;
+            for (test_index, test) in tests.into_iter().enumerate() {
+                let directory = evidence_root.join(format!("{artifact_index:04}-{test_index:08}"));
+                // fault-site: rust-test-runner.test-evidence-directory
+                fs::create_dir(&directory)
+                    .map_err(|error| RustTestRunnerError::Io(error.to_string()))?;
+                tasks.push(ProcessTask {
+                    ordinal: tasks.len(),
+                    artifact_index,
+                    test_index,
+                    artifact: artifact.clone(),
+                    test,
+                    directory,
+                });
+            }
+        }
+        // Each child runs just one test. Apply libtest's concurrency setting
+        // here, where the independent test processes are actually scheduled.
+        let workers = libtest_parallelism(requested).min(tasks.len());
+        schedule(&mut tasks, workers, &request.root);
+        let thread_argument = requested.map(|threads| format!("--test-threads={threads}"));
+        let next = AtomicUsize::new(0);
+        if options.publish_on_cancel {
+            crate::child_signal_guard::allow_cancellation();
+        }
+        // A nextest run has returned above: this is `cargo test`. Its doctests
+        // run beside the libtest cases rather than after them: each case, either
+        // kind, is a process of its own writing its own evidence directory, so
+        // attribution does not depend on what else runs. Past the run's deadline
+        // they are not started.
+        let start_doctests = selection.run_doctests && !crate::child_signal_guard::stopping_cases();
+        let (outcomes, doctests) = std::thread::scope(|scope| {
+            let doctests = start_doctests.then(|| {
+                crate::threads::spawn_scoped(scope, || {
+                    // What the doctests say is written after the libtest reports,
+                    // where `cargo test` prints it.
+                    let mut written = Vec::new();
+                    let mut exit = 0;
+                    let results = crate::rust_owned_doctests::run_doctests(
+                        project,
+                        &invocation,
+                        &selection,
+                        &evidence_root.join("doctests"),
+                        run_id,
+                        &mut written,
+                        &mut exit,
+                    );
+                    (results, written, exit)
+                })
+            });
+            let (send, receive) = std::sync::mpsc::channel();
+            let launch = |send: std::sync::mpsc::Sender<Activity>| {
+                loop {
+                    // Past the run's deadline no other test is started.
+                    if crate::child_signal_guard::stopping_cases() {
+                        break;
+                    }
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(task) = tasks.get(index) else { break };
+                    let run = |command: &mut Command| {
+                        // Each libtest process starts its own scratch-file counters at
+                        // zero. Keep simultaneous native cases from deleting one
+                        // another's files, including files used by their children.
+                        // Integration tests can start the same Worker from different
+                        // packages. They must see the same locks before rebuilding
+                        // a bundle that another test's wrangler is watching.
+                        let worker_suite =
+                            rust_workers.is_some() && task.artifact.kind == "integration";
+                        let _scratch = (workers > 1 && launcher.runner.is_none() && !worker_suite)
+                            .then(|| test_scratch_directory(command))
+                            .transpose()?;
+                        if uncaptured {
+                            command.arg("--nocapture");
+                        }
+                        crate::child_signal_guard::test_output(
+                            command,
+                            uncaptured.then_some(shown_without_capture),
+                            options.timeout,
+                        )
+                    };
+                    let started = Instant::now();
+                    let _ = send.send(Activity::Started(index, started));
+                    let result = run(launcher
+                        .command(&task.artifact.executable, Some(&task.directory))
+                        // No --nocapture unless asked: libtest's in-memory capture is what
+                        // plain `cargo test` gives users, and it re-emits a
+                        // failing test's output, which `.output()` still
+                        // receives. Streaming instead turns every print in a
+                        // hot loop into an unbuffered stderr syscall: bytes'
+                        // advance_bytes_mut_remaining_capacity prints per
+                        // iteration, and --nocapture alone cost 6.9s of its
+                        // 14.4s (baseline 8.0s streamed vs 1.0s captured).
+                        .args(["--exact", &task.test])
+                        .args(&thread_argument)
+                        .args(&ignored_mode)
+                        .args(coloured_results.then_some("--color=always"))
+                        .current_dir(&task.artifact.package_directory)
+                        .envs(instrumented_stack_environment())
+                        .env(crate::rust_runtime::RUN_ID_ENV, run_id)
+                        .envs(dynamic_library_environment(
+                            target_libdir,
+                            &task.artifact.executable,
+                        ))
+                        .envs(crate::rust_runtime::evidence_environment(
+                            &project.probes.token,
+                            &task.directory,
+                        ))
+                        .envs(
+                            rust_workers
+                                .iter()
+                                .flat_map(|workers| workers.environment()),
+                        ));
+                    let _ = send.send(Activity::Finished(index, result, started.elapsed()));
+                }
+            };
+            let launchers = (0..workers)
+                .map(|_| {
+                    let sender = send.clone();
+                    crate::threads::spawn_scoped(scope, move || launch(sender))
+                })
+                .collect::<Vec<_>>();
+            drop(send);
+            let outcomes = progress(receive, &tasks, &options, diagnostics);
+            launchers
+                .into_iter()
+                .for_each(|launcher| launcher.join().unwrap_or_else(crate::threads::rethrow));
+            let doctests = doctests.map(|phase| phase.join().expect("the doctest phase panicked"));
+            (outcomes, doctests)
+        });
+        crate::child_signal_guard::finish_cases();
+        Ok::<_, RustTestRunnerError>((outcomes?, doctests, unasked))
+    };
+    let cases = if early {
+        let (built, cases) = crate::threads::both(build, || run_cases(&tests, diagnostics));
+        let (built, fresh) = built?;
+        if fresh && built == tests {
+            cases
+        } else {
+            tests = built;
+            tests.keep(project, false);
+            // fault-site: rust-test-runner.discard-early-evidence
+            fs::remove_dir_all(&evidence_root)
+                .and_then(|()| fs::create_dir_all(&evidence_root))
+                .map_err(io_error)?;
+            run_cases(&tests, diagnostics)
+        }
+    } else {
+        run_cases(&tests, diagnostics)
+    };
+    let (mut outcomes, doctests, unasked) = cases?;
+    let artifacts = &tests.artifacts;
     outcomes.sort_by_key(|outcome| outcome.task.ordinal);
     // What each test's Worker ran, as region files of its own evidence; and
     // the crates `wrangler dev` built for them, whose files count though the
@@ -3336,9 +3505,9 @@ pub(crate) fn run_project_tests(
             crate::rust_libtest_report::libtest_report(&cases, terse),
         ));
     }
-    for (artifact, all) in unasked {
+    for (index, all) in unasked {
         reports.push(announced(
-            artifact,
+            &artifacts[index],
             crate::rust_libtest_report::unasked_report(all),
         ));
     }
@@ -3575,7 +3744,18 @@ mod tests {
             }]
         })).unwrap();
         let verify = |raw: &RawTestResult, compact| {
-            let bytes = rust_archive_result(raw, &[]);
+            let bytes = rust_archive_result(raw, &[], None);
+            // With the ids an archive holds once, it reads back the same.
+            let ids = ["d", "e", "first", "last"];
+            let packer = crate::result_ids::Packer::new(&ids, &[]);
+            let packed = rust_archive_result(raw, &[], Some(&packer));
+            let held = serde_json::to_vec(&ids).unwrap();
+            let held = crate::result_ids::Ids::read(&held).unwrap();
+            assert_ne!(packed, bytes);
+            assert_eq!(
+                String::from_utf8(held.unpack(&packed).unwrap()).unwrap(),
+                String::from_utf8_lossy(&bytes)
+            );
             assert_eq!(
                 String::from_utf8_lossy(&bytes).contains("eventRuns"),
                 compact
@@ -4573,7 +4753,7 @@ mod tests {
                 )
                 .unwrap(),
             )
-            .map(|artifacts| artifacts.len())
+            .map(|built| built.artifacts.len())
             .map_err(|error| error.to_string())
         };
         let outside = fs::canonicalize("/bin/sh").unwrap();
@@ -4604,7 +4784,7 @@ mod tests {
                 )
                 .unwrap(),
             )
-            .map(|artifacts| artifacts.len())
+            .map(|built| built.artifacts.len())
             .map_err(|error| error.to_string())
         };
         // A line that is no JSON is no message of Cargo's.
@@ -5559,7 +5739,7 @@ mod tests {
         retain_measured(
             &mut snapshot,
             &mut refs,
-            &BTreeSet::from(["0:missed".into(), "b:missed".into()]),
+            &["0:missed", "b:missed"].into_iter().collect(),
         );
         assert_eq!(refs, [row(2, 0), row(3, -1)]);
         assert_eq!(snapshot.hits, ["a:missed"]);
@@ -5621,26 +5801,28 @@ mod tests {
             assertion_sites: Vec::new(),
             probe_tables: Default::default(),
         };
-        let entry = |thread: u64, observation: O| RustProbeEntry {
-            thread,
-            observation,
-        };
+        fn entry(thread: u64, observation: O<'_>) -> RustProbeEntry<'_> {
+            RustProbeEntry {
+                thread,
+                observation,
+            }
+        }
         let index = EvidenceIndex::new(&manifest);
         let read = |entries: Vec<RustProbeEntry>| snapshot_regions(&index, [entries], "attempt");
         for (entries, expected) in [
-            (vec![entry(1, O::Hit { id: "zzz".into() })], "zzz"),
+            (vec![entry(1, O::Hit { id: "zzz" })], "zzz"),
             (
                 vec![entry(
                     1,
                     O::Decision {
-                        id: "zzz".into(),
+                        id: "zzz",
                         values: vec![],
                         outcome: true,
                     },
                 )],
                 "zzz",
             ),
-            (vec![entry(1, O::Assertion { id: "zzz".into() })], "zzz"),
+            (vec![entry(1, O::Assertion { id: "zzz" })], "zzz"),
         ] {
             assert!(
                 matches!(read(entries), Err(RustTestRunnerError::UnknownProbe(id)) if id == expected)
@@ -5650,7 +5832,7 @@ mod tests {
             read(vec![entry(
                 1,
                 O::Decision {
-                    id: "d".into(),
+                    id: "d",
                     values: vec![Some(true)],
                     outcome: true
                 }
@@ -5662,16 +5844,16 @@ mod tests {
             })
         ));
         let evidence = read(vec![
-            entry(1, O::Hit { id: "alt".into() }),
+            entry(1, O::Hit { id: "alt" }),
             entry(
                 2,
                 O::Decision {
-                    id: "d".into(),
+                    id: "d",
                     values: vec![Some(true), Some(false)],
                     outcome: false,
                 },
             ),
-            entry(1, O::Assertion { id: "p".into() }),
+            entry(1, O::Assertion { id: "p" }),
         ]);
         let first = evidence.unwrap();
         assert_eq!(first.snapshot.hits, ["alt", "d:outcome:false"]);
@@ -5683,9 +5865,9 @@ mod tests {
         // set, while each witnessed occurrence keeps its phase and order.
         let region = || {
             vec![
-                entry(1, O::Hit { id: "p".into() }),
-                entry(1, O::Hit { id: "alt".into() }),
-                entry(1, O::Assertion { id: "p".into() }),
+                entry(1, O::Hit { id: "p" }),
+                entry(1, O::Hit { id: "alt" }),
+                entry(1, O::Assertion { id: "p" }),
             ]
         };
         let repeated = snapshot_regions(&index, [region(), region()], "helper").unwrap();
@@ -5708,12 +5890,8 @@ mod tests {
 
         // The second test uses the same lookup tables and thread number,
         // but cannot witness the first test's pending decision.
-        let second = snapshot_regions(
-            &index,
-            [vec![entry(2, O::Assertion { id: "p".into() })]],
-            "second",
-        )
-        .unwrap();
+        let second =
+            snapshot_regions(&index, [vec![entry(2, O::Assertion { id: "p" })]], "second").unwrap();
         assert_eq!(second.phases[0].id, "second:assertion:1");
         assert!(second.snapshot.hits.is_empty());
         assert!(second.snapshot.decisions.is_empty());

@@ -144,7 +144,15 @@ impl Measured {
     ) -> u32 {
         let number = self.probes.len() as u32;
         let id = u64::from(number);
-        self.probes.insert(id, GoProbe { id, target, at });
+        self.probes.insert(
+            id,
+            GoProbe {
+                id,
+                target,
+                at,
+                by: Vec::new(),
+            },
+        );
         by.into_iter()
             .for_each(|probe| self.proves[probe].push(number));
         number
@@ -450,7 +458,7 @@ mod tests {
         let mut package = Package::default();
         let source = json!({
             "base": 0, "room": 0, "slots": 0, "records": records, "mutants": [],
-            "groups": [], "places": [], "of": "",
+            "groups": [], "places": [], "declares": false, "of": "",
         });
         package
             .files
